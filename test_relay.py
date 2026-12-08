@@ -46,6 +46,8 @@ def same_game(relay, players, skip=()):
         if p.rows != relay.history:
             k = next((j for j, (a, b) in enumerate(zip(p.rows, relay.history)) if a != b), len(p.rows))
             problems.append(f"P{i} applied {len(p.rows)} of {len(relay.history)} steps, first difference at {k}")
+        if not p.ended.is_set():
+            problems.append(f"P{i} never got the END")
         if ref is None:
             ref = p.sums
         elif p.sums != ref:
@@ -77,8 +79,8 @@ async def t_desync_found():
     out = []
     if not relay.desyncs:
         out.append("the relay saw no desync")
-    elif relay.desyncs[0] != (want, 0b010):
-        out.append(f"first desync {relay.desyncs[0]}, expected ({want}, slot 1)")
+    elif relay.desyncs[0] != (want, 1 << ps[1].slot):     # slots go in the order HELLOs arrive
+        out.append(f"first desync {relay.desyncs[0]}, expected ({want}, slot {ps[1].slot})")
     if not any(p.desyncs for p in (ps[0], ps[2])):
         out.append("the players were not told")
     return out
@@ -87,17 +89,18 @@ async def t_desync_found():
 async def t_leave():
     relay, ps = await game(3, 800, loss=0.05, leave={2: 300})
     out = same_game(relay, ps, skip={2})
-    gone = [row[2] == P.ABSENT for row in relay.history]
+    s = ps[2].slot                              # P2's slot: the order HELLOs arrived in
+    gone = [row[s] == P.ABSENT for row in relay.history]
     if True not in gone:
-        return out + ["slot 2 never became ABSENT"]
+        return out + [f"slot {s} (P2) never became ABSENT"]
     k = gone.index(True)
     if not all(gone[k:]):
-        out.append("slot 2 came back")
+        out.append(f"slot {s} came back")
     if VERBOSE:
-        print(f"    slot 2 ABSENT from step {k}")
+        print(f"    slot {s} ABSENT from step {k}")
     for i in (0, 1):
-        if not (ps[i].sim.present >> 2) & 1 == 0:
-            out.append(f"P{i} still has slot 2")
+        if not (ps[i].sim.present >> s) & 1 == 0:
+            out.append(f"P{i} still has slot {s}")
     return out + ([f"desyncs {relay.desyncs}"] if relay.desyncs else [])
 
 

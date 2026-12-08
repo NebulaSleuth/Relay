@@ -31,6 +31,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import protocol as P
 
+END_REPEATS, END_EVERY = 10, 0.2        # the END, sent 10 times 0.2 s apart
+
 
 class Player:
     def __init__(self, addr, slot, name):
@@ -233,9 +235,14 @@ class Relay(asyncio.DatagramProtocol):
                 if p.gone_at is None and p.next < len(self.history):
                     self.send(p, P.steps(p.next, self.history[p.next:p.next + P.MAX_STEPS_PER_PACKET]))
             await asyncio.sleep(period)
-        for p in self.players.values():
-            if p.gone_at is None:
-                self.send(p, P.end(P.END_ROUND))
+        # END over 2 s: a datagram can be lost, and a C64 that misses the only
+        # END just stops with no word why (the C64U, 2026-12-07); a second
+        # END changes nothing on a player that has it
+        for _ in range(END_REPEATS):
+            for p in self.players.values():
+                if p.gone_at is None:
+                    self.send(p, P.end(P.END_ROUND))
+            await asyncio.sleep(END_EVERY)
         self.report()
         self.done.set()
 
