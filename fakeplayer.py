@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Michael Hartman
+
+"""A scripted arena player: what a C64 does on the network, in Python.
+
+    python fakeplayer.py [--relay 127.0.0.1:6465] [--name BOT] [--loss 0.1]
+                         [--jitter 0.02] [--leave-at N] [--corrupt-at N]
+
+Joins the relay, sends a joystick byte (from its own random script) every
+step, applies the relay's steps strictly in order to a small deterministic
+stand-in for the game (Sim), and reports a state checksum every SUM_EVERY
+steps. --loss drops that share of packets both ways and --jitter delays
+incoming ones by up to that many seconds, to exercise the relay's resends.
+--leave-at stops answering at that step; --corrupt-at changes its own state
+there, to check that the relay notices.
+"""
+import argparse
+import asyncio
+import random
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import protocol as P
+
+SUM_EVERY = 25
+UP, DOWN, LEFT, RIGHT, FIRE = 1, 2, 4, 8, 16
+
+
+class Sim:
+    """A stand-in for the game's step: 16-bit maths only, like the 6510's."""
+
+    def __init__(self, seed, mask):
+        self.rng = (seed & 0xFFFF) or 1
+        self.present = mask
+        self.x = [(seed >> (8 * i)) & 0xFF for i in range(P.MAX_PLAYERS)]
+        self.y = [((seed >> (8 * i)) * 7) & 0x3FF for i in range(P.MAX_PLAYERS)]
+        self.score = [0] * P.MAX_PLAYERS
+        self.step = 0
+
+    def next_random(self):                    # 16-bit xorshift
+        r = self.rng
+        r ^= (r << 7) & 0xFFFF
+        r ^= r >> 9
+        r ^= (r << 8) & 0xFFFF
+        self.rng = r
+        return r
+
+    def apply(self, row):
+        for i, v in enumerate(row):
+            if not self.present >> i & 1:
+                continue
+            if v == P.ABSENT:
+                self.present &= ~(1 << i)
+                continue
+            dx = (v & RIGHT and 3) - (v & LEFT and 3)
+            dy = (v & DOWN and 3) - (v & UP and 3)
+            self.x[i] = (self.x[i] + dx) & 0x3FF
+            self.y[i] = (self.y[i] + dy) & 0x3FF
+            if v & FIRE and self.next_random() & 7 == 0:
+                self.score[i] = (self.score[i] + 1) & 0xFFFF
+        self.step += 1
+
+    def checksum(self):
+        s = self.rng ^ self.present
+        for i in range(P.MAX_PLAYERS):
+            s = ((s << 1) | (s >> 15)) & 0xFFFF
+            s = (s + self.x[i] + (self.y[i] << 3) + self.score[i]) & 0xFFFF
+        return s
+
+
+class FakePlayer(asyncio.DatagramProtocol):
+    def __init__(self, name="BOT", loss=0.0, jitter=0.0, leave_at=None, corrupt_at=None,
+                 script_seed=None, quiet=False, sums=True):
+        self.report_sums = sums
+        self.name, self.loss, self.jitter = name, loss, jitter
+        self.leave_at, self.corrupt_at = leave_at, corrupt_at
+        self.script = random.Random(script_seed)
+        self.quiet = quiet
+        self.slot = None
+        self.started = asyncio.Event()
+        self.ended = asyncio.Event()
+        self.sim = None
+        self.pending = {}                     # step -> row, not yet applied
+        self.sums = {}                        # step -> checksum after that step
+        self.last_sum = None                  # (step, sum) to report
+        self.rows = []                        # every row applied, for checking
+        self.desyncs = []
+        self.joystick = 0
+        self.refused = None
+        self.transport = None
+
+    def say(self, text):
+        if not self.quiet:
+            print(f"[{self.name}] {text}", flush=True)
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def send(self, data):
+        if random.random() >= self.loss:
+            self.transport.sendto(data)
+
+    def datagram_received(self, data, addr):
+        if self.loss and random.random() < self.loss:
+            return
+        if self.jitter:
+            asyncio.get_running_loop().call_later(random.random() * self.jitter, self.handle, data)
+        else:
+            self.handle(data)
+
+    def handle(self, data):
+        t, f = P.parse(data)
+        self.heard = asyncio.get_running_loop().time()
+        if t == P.WELCOME and self.slot is None:
+            self.slot = f["slot"]
+            self.say(f"slot {self.slot}")
+        elif t == P.REFUSED:
+            self.refused = f["reason"]
+            self.ended.set()
+        elif t == P.START and self.sim is None:
+            self.sim = Sim(f["seed"], f["mask"])
+            self.slot = f["slot"]
+            self.rate = f["rate"]
+            self.say(f"start, seed {f['seed']:08X}, players {f['mask']:04b}")
+            self.started.set()
+        elif t == P.STEPS and self.sim is not None:
+            first = P.unwrap(self.sim.step, f["first"])
+            for i, row in enumerate(f["rows"]):
+                if first + i >= self.sim.step:
+                    self.pending[first + i] = row
+            while self.sim.step in self.pending:
+                if self.leave_at is not None and self.sim.step >= self.leave_at:
+                    break
+                row = self.pending.pop(self.sim.step)
+                self.sim.apply(row)
+                self.rows.append(row)
+                if self.corrupt_at is not None and self.sim.step == self.corrupt_at:
+                    self.sim.x[0] ^= 1
+                s = self.sim.step - 1             # the step just applied
+                if s % SUM_EVERY == 0:
+                    self.sums[s] = self.sim.checksum()
+                    self.last_sum = (s, self.sums[s])
+        elif t == P.DESYNC:
+            if (f["step"], f["mask"]) not in self.desyncs:
+                self.desyncs.append((f["step"], f["mask"]))
+                self.say(f"DESYNC at step {f['step']}, slots {f['mask']:04b}")
+        elif t == P.END:
+            self.ended.set()
+
+    async def run(self, host, port):
+        loop = asyncio.get_running_loop()
+        await loop.create_datagram_endpoint(lambda: self, remote_addr=(host, port))
+        while not self.started.is_set() and not self.ended.is_set():   # join
+            self.send(P.hello(self.name))
+            try:
+                await asyncio.wait_for(asyncio.shield(self.started.wait()), 0.25)
+            except asyncio.TimeoutError:
+                pass
+        period = 1 / self.rate if self.sim else 0.04
+        t = self.heard = loop.time()
+        while not self.ended.is_set():
+            if loop.time() - self.heard > 2.0:     # the END may have been lost
+                self.say("relay silent, stopping")
+                break
+            if self.leave_at is not None and self.sim.step >= self.leave_at:
+                self.say(f"leaving at step {self.sim.step}")
+                break
+            if self.script.random() < 0.1:       # a new joystick position now and then
+                self.joystick = self.script.randrange(32)
+            ss, sv = self.last_sum if self.last_sum and self.report_sums else (P.NO_SUM, 0)
+            self.send(P.input_msg(self.sim.step, self.joystick, ss, sv))
+            t += period
+            await asyncio.sleep(max(0, t - loop.time()))
+        if self.transport:
+            self.transport.close()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--relay", default="127.0.0.1:6465")
+    ap.add_argument("--name", default="BOT")
+    ap.add_argument("--loss", type=float, default=0.0)
+    ap.add_argument("--jitter", type=float, default=0.0)
+    ap.add_argument("--leave-at", type=int)
+    ap.add_argument("--corrupt-at", type=int)
+    ap.add_argument("--no-sums", action="store_true",
+                    help="report no checksums (playing with real C64s: this Sim is not their game)")
+    a = ap.parse_args()
+    host, port = a.relay.rsplit(":", 1)
+    p = FakePlayer(a.name, a.loss, a.jitter, a.leave_at, a.corrupt_at, sums=not a.no_sums)
+    asyncio.run(p.run(host, int(port)))
+    if p.sim:
+        print(f"[{p.name}] applied {p.sim.step} steps, checksum {p.sim.checksum():04X}, "
+              f"desyncs {len(p.desyncs)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
