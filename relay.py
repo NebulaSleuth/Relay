@@ -2,14 +2,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Michael Hartman
 
-"""The arena relay: lobbies, and lockstep for 2-4 C64s with the relay as the
-clock.
+"""The C64 game relay: lobbies, names and statistics, and lockstep for 2-4
+C64s with the relay as the clock, for any game games.json lists (the arena
+first).
 
-    python relay.py [--port 6465] [--countdown 20] [--rate 25] [--delay 2]
-                    [--steps 0] [--log DIR]
+    python relay.py [--port 6465] [--games games.json] [--db arena.db]
+                    [--countdown S] [--steps 0] [--log DIR]
 
-A player says HELLO with a name and a group code (none for QUICK MATCH)
-and goes into a lobby: the group's, or the first public one with room.
+A player says HELLO with a game, a name (and its token, or none for a
+guest) and a group code (none for QUICK MATCH) and goes into a lobby of
+that game: the group's, or the first public one with room. Each game's
+players, step rate, input delay and countdown come from games.json
+(--countdown, --rate and --delay override them all, for tests).
 With two players in a lobby a countdown starts (--countdown seconds; a
 third or fourth player does not restart it); at 0, or as soon as four are
 in, the lobby's game starts. A game sends START (seed, players, names) and
@@ -19,8 +23,11 @@ from the one it asks for next. Players report state checksums (DESYNC when
 they differ) and, when the round is over, its RESULT; when the players
 agree the game ends (END) and they go back to a lobby with a new HELLO.
 A player silent for --drop seconds has left. --steps ends every game after
-that many steps (tests; 0: when the round is over). Each game's log and
-replay go to --log. notes/arena.md sections 1.6 and 6 have the protocol.
+that many steps (tests; 0: when the round is over). A match whose results
+agreed is recorded in the statistics (--db) for its registered players;
+REGISTER gives a new name its token, QUERY a page of a game's leaderboard.
+Each game's log and replay go to --log. notes/arena.md sections 1.6 and 6
+have the protocol.
 """
 import argparse
 import asyncio
@@ -35,16 +42,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import protocol as P
+from stats import Stats, load_games
 
 END_REPEATS, END_EVERY = 10, 0.2        # the END, sent 10 times 0.2 s apart
 LOBBY_EVERY = 0.5                       # a LOBBY to each player this often
 RESULT_WAIT = 3.0                       # after the first RESULT, seconds to wait for the rest
-MAX_ROUND_STEPS = 25 * 60 * 4           # a round is 3 minutes; past 4, the game ends
+REGISTER_EVERY = 1.0                    # one REGISTER a second from an address
 
 
 class Player:
-    def __init__(self, addr, slot, name):
-        self.addr, self.slot, self.name = addr, slot, name
+    def __init__(self, addr, slot, name, registered=False):
+        self.addr, self.slot, self.name, self.registered = addr, slot, name, registered
         self.input = 0
         self.next = 0                  # first step it does not hold
         self.heard = time.monotonic()
@@ -56,8 +64,11 @@ class Player:
 
 
 class Lobby:
-    def __init__(self, server, group):
-        self.server, self.group = server, group      # group "" = public
+    def __init__(self, server, game, group):
+        self.server, self.game, self.group = server, game, group     # group "" = public
+        self.cfg = server.cfg(game)
+        self.min_players = self.cfg["players"][0]
+        self.max_players = min(self.cfg["players"][1], P.MAX_PLAYERS)
         self.players = {}              # addr -> Player
         self.deadline = None           # when the countdown ends
         self.counting_from = None      # when it started (tests)
@@ -72,21 +83,21 @@ class Lobby:
     def mask(self):
         return sum(1 << p.slot for p in self.players.values())
 
-    def add(self, addr, name):
+    def add(self, addr, name, registered):
         used = {p.slot for p in self.players.values()}
         slot = min(s for s in range(P.MAX_PLAYERS) if s not in used)
-        p = Player(addr, slot, name)
+        p = Player(addr, slot, name, registered)
         self.players[addr] = p
-        if len(self.players) >= self.server.min_players and self.deadline is None:
+        if len(self.players) >= self.min_players and self.deadline is None:
             self.counting_from = time.monotonic()
-            self.deadline = self.counting_from + self.server.countdown
+            self.deadline = self.counting_from + self.cfg["countdown"]
         self.next_lobby = 0                          # tell everyone at once
         return p
 
     def remove(self, addr, why):
         p = self.players.pop(addr)
         self.server.log("lobby_leave", group=self.group, name=p.name, why=why)
-        if len(self.players) < self.server.min_players:
+        if len(self.players) < self.min_players:
             self.deadline = None
         self.next_lobby = 0
 
@@ -95,7 +106,7 @@ class Lobby:
         for addr, p in list(self.players.items()):
             if now - p.heard > self.server.drop:
                 self.remove(addr, "silent")
-        if len(self.players) >= P.MAX_PLAYERS or (self.deadline is not None and now >= self.deadline):
+        if len(self.players) >= self.max_players or (self.deadline is not None and now >= self.deadline):
             return True
         if now >= self.next_lobby:
             if self.deadline is None:
@@ -112,9 +123,11 @@ class Lobby:
 class Game:
     """One match: the lockstep of M1-M3, for the lobby's players."""
 
-    def __init__(self, server, gid, players, seed):
-        self.server, self.gid = server, gid
-        self.rate, self.delay, self.limit = server.rate, server.delay, server.steps
+    def __init__(self, server, gid, game, players, seed):
+        self.server, self.gid, self.game = server, gid, game
+        cfg = server.cfg(game)
+        self.rate, self.delay, self.limit = cfg["rate"], cfg["delay"], server.steps
+        self.max_steps = int(cfg["max_minutes"] * 60 * cfg["rate"])
         self.seed = seed
         self.players = {p.addr: p for p in players}
         for p in players:
@@ -174,8 +187,9 @@ class Game:
     def on_result(self, p, f):
         if p.result is not None or self.end_reason:
             return
-        p.result = (P.unwrap(len(self.history), f["step"]), f["winner"], tuple(f["kills"]), tuple(f["deaths"]))
-        self.log("result_from", slot=p.slot, step=p.result[0], winner=p.result[1], kills=p.result[2])
+        p.result = (P.unwrap(len(self.history), f["step"]), f["winner"], tuple(f["score"]), tuple(f["other"]))
+        self.log("result_from", slot=p.slot, step=p.result[0], winner=p.result[1], score=p.result[2],
+                 other=p.result[3])
         if self.first_result_at is None:
             self.first_result_at = time.monotonic()
         self.check_results()
@@ -190,9 +204,10 @@ class Game:
         if len(counts) == 1 and (n == len(here) or timeout):
             self.result = best
             self.end_reason = P.END_ROUND
-            step, winner, kills, deaths = best
+            step, winner, score, other = best
             self.log("result", step=step, winner=self.names[winner] if winner < P.MAX_PLAYERS else None,
-                     kills={self.names[s]: kills[s] for s in range(P.MAX_PLAYERS) if self.names[s]},
+                     score={self.names[s]: score[s] for s in range(P.MAX_PLAYERS) if self.names[s]},
+                     other={self.names[s]: other[s] for s in range(P.MAX_PLAYERS) if self.names[s]},
                      reported=len(got), players=len(here))
         else:
             self.end_reason = P.END_MISMATCH
@@ -277,7 +292,7 @@ class Game:
             if self.limit and len(self.history) >= self.limit:
                 self.end_reason = P.END_STOPPED
                 break
-            if len(self.history) >= MAX_ROUND_STEPS:
+            if len(self.history) >= self.max_steps:
                 self.end_reason = P.END_TOO_LONG
                 break
             if all(p.gone_at is not None for p in self.players.values()):
@@ -302,8 +317,21 @@ class Game:
                 if p.gone_at is None:
                     self.server.send(p, P.end(self.end_reason))
             await asyncio.sleep(END_EVERY)
+        self.record()
         self.report()
         self.done.set()
+
+    def record(self):
+        """An agreed match into the statistics, for its registered players."""
+        if self.end_reason != P.END_ROUND or self.result is None:
+            return
+        _, winner, score, other = self.result
+        mid = self.server.stats.record(self.game, self.group, len(self.history), self.rate, [
+            {"name": p.name, "slot": p.slot, "score": score[p.slot], "other": other[p.slot],
+             "win": p.slot == winner and p.gone_at is None, "registered": p.registered,
+             "steps": p.gone_at if p.gone_at is not None else len(self.history)}
+            for p in self.players.values()])
+        self.log("recorded", match=mid)
 
     def report(self):
         for p in sorted(self.players.values(), key=lambda q: q.slot):
@@ -318,10 +346,14 @@ class Game:
 class Relay(asyncio.DatagramProtocol):
     """Every lobby and game, on one socket."""
 
-    def __init__(self, countdown=20.0, rate=25, delay=2, steps=0, drop=3.0, seed=None,
-                 min_players=2, log_dir=None, quiet=False):
-        self.countdown, self.rate, self.delay, self.steps, self.drop = countdown, rate, delay, steps, drop
-        self.seed, self.min_players, self.quiet = seed, min_players, quiet
+    def __init__(self, games=None, db=":memory:", countdown=None, rate=None, delay=None, steps=0, drop=3.0,
+                 seed=None, log_dir=None, quiet=False):
+        self.catalog = games if games is not None else load_games()     # game code -> settings
+        self.overrides = {k: v for k, v in (("countdown", countdown), ("rate", rate), ("delay", delay))
+                          if v is not None}
+        self.stats = Stats(db, self.catalog)
+        self.steps, self.drop, self.seed, self.quiet = steps, drop, seed, quiet
+        self.last_register = {}        # addr -> time
         self.log_dir = log_dir
         self.stamp = time.strftime("%Y%m%d-%H%M%S")
         self.lobbies = []
@@ -335,6 +367,9 @@ class Relay(asyncio.DatagramProtocol):
         if log_dir:
             Path(log_dir).mkdir(parents=True, exist_ok=True)
             self.log_file = open(Path(log_dir) / f"arena-{self.stamp}-server.log", "w", encoding="utf-8")
+
+    def cfg(self, game):
+        return {**self.catalog[game], **self.overrides}
 
     def log(self, event, quiet=False, **kw):
         kw = {"t": round(time.monotonic(), 3), "event": event, **kw}
@@ -366,6 +401,10 @@ class Relay(asyncio.DatagramProtocol):
             p.received += 1
         if t == P.HELLO:
             self.on_hello(addr, f, at, p)
+        elif t == P.REGISTER:
+            self.on_register(addr, f)
+        elif t == P.QUERY:
+            self.on_query(addr, f)
         elif isinstance(at, Game) and p and p.gone_at is None and not at.done.is_set():
             if t == P.INPUT:
                 at.on_input(p, f)
@@ -388,22 +427,53 @@ class Relay(asyncio.DatagramProtocol):
         if isinstance(at, Lobby):
             self.transport.sendto(P.welcome(p.slot, P.MAX_PLAYERS), addr)
             return
+        game = P.clean_game(f["game"])
+        if game not in self.catalog:
+            self.transport.sendto(P.refused(P.REFUSE_GAME), addr)
+            return
         name, group = P.clean_name(f["name"]), P.clean_group(f["group"])
         if name is None or group is None:
             self.transport.sendto(P.refused(P.REFUSE_NAME), addr)
             return
-        lobby = self.lobby_for(group)
-        p = lobby.add(addr, name)
+        who = self.stats.check(name, f["token"])
+        if who == "taken":
+            self.transport.sendto(P.refused(P.REFUSE_TAKEN), addr)
+            return
+        lobby = self.lobby_for(game, group)
+        p = lobby.add(addr, name, who == "ok")
         self.where[addr] = lobby
-        self.log("join", group=group or "public", slot=p.slot, name=name, addr=f"{addr[0]}:{addr[1]}",
-                 players=len(lobby.players))
+        self.log("join", game=game, group=group or "public", slot=p.slot, name=name,
+                 guest=who != "ok", addr=f"{addr[0]}:{addr[1]}", players=len(lobby.players))
         self.transport.sendto(P.welcome(p.slot, P.MAX_PLAYERS), addr)
 
-    def lobby_for(self, group):
+    def on_register(self, addr, f):
+        now = time.monotonic()
+        if now - self.last_register.get(addr, -REGISTER_EVERY) < REGISTER_EVERY:
+            return                                  # (the C64 asks again)
+        self.last_register[addr] = now
+        name = P.clean_name(f["name"])
+        if name is None or name != f["name"].upper():
+            self.transport.sendto(P.key(P.KEY_BAD), addr)
+            return
+        token = self.stats.register(name)
+        self.log("register", name=name, ok=token is not None, addr=f"{addr[0]}:{addr[1]}")
+        self.transport.sendto(P.key(P.KEY_OK, token) if token else P.key(P.KEY_TAKEN), addr)
+
+    def on_query(self, addr, f):
+        game = P.clean_game(f["game"])
+        if game not in self.catalog:
+            self.transport.sendto(P.refused(P.REFUSE_GAME), addr)
+            return
+        rows, total, own = self.stats.page(game, f["page"], P.clean_name(f["name"]) if f["name"] else None)
+        def short(r):
+            return None if r is None else (r[0], r[1], r[3], r[4], r[5], r[2])
+        self.transport.sendto(P.page(f["page"], total, [short(r) for r in rows], short(own)), addr)
+
+    def lobby_for(self, game, group):
         for lb in self.lobbies:
-            if lb.group == group and len(lb.players) < P.MAX_PLAYERS:
+            if lb.game == game and lb.group == group and len(lb.players) < lb.max_players:
                 return lb
-        lb = Lobby(self, group)
+        lb = Lobby(self, game, group)
         self.lobbies.append(lb)
         return lb
 
@@ -411,12 +481,12 @@ class Relay(asyncio.DatagramProtocol):
     def start_game(self, lobby):
         self.lobbies.remove(lobby)
         players = list(lobby.players.values())
-        if len(players) < self.min_players:
+        if len(players) < lobby.min_players:
             for p in players:                       # (only when the rest went silent at the deadline)
                 del self.where[p.addr]
             return
         seed = self.seed if self.seed is not None else random.getrandbits(32)
-        g = Game(self, next(self.gids), players, seed)
+        g = Game(self, next(self.gids), lobby.game, players, seed)
         g.group, g.counting_from, g.started_at = lobby.group, lobby.counting_from, time.monotonic()
         self.games.append(g)
         for p in players:
@@ -485,17 +555,20 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=6465)
-    ap.add_argument("--countdown", type=float, default=20.0, help="seconds from the second player to the start")
-    ap.add_argument("--rate", type=int, default=25, help="steps a second (1-255)")
-    ap.add_argument("--delay", type=int, default=2, help="steps a C64 buffers before it plays")
+    ap.add_argument("--games", default=str(Path(__file__).resolve().parent / "games.json"))
+    ap.add_argument("--db", default=str(Path(__file__).resolve().parent / "arena.db"), help="the statistics")
+    ap.add_argument("--countdown", type=float, help="every game's countdown, seconds (default: games.json's)")
+    ap.add_argument("--rate", type=int, help="every game's steps a second (default: games.json's)")
+    ap.add_argument("--delay", type=int, help="every game's input delay, steps (default: games.json's)")
     ap.add_argument("--steps", type=int, default=0, help="end every game after this many steps (0: at the round's end)")
     ap.add_argument("--drop", type=float, default=3.0, help="seconds of silence before a player has left")
     ap.add_argument("--seed", type=lambda s: int(s, 0), help="every game's seed (tests)")
     ap.add_argument("--log", default=str(Path(__file__).resolve().parent / "logs"))
     a = ap.parse_args()
-    print(f"arena relay on UDP {a.host}:{a.port}: lobbies, {a.countdown:g} s countdown")
-    asyncio.run(serve(a.host, a.port, countdown=a.countdown, rate=a.rate, delay=a.delay,
-                      steps=a.steps, drop=a.drop, seed=a.seed, log_dir=a.log))
+    games = load_games(a.games)
+    print(f"relay on UDP {a.host}:{a.port}: games {', '.join(games)}, statistics in {a.db}")
+    asyncio.run(serve(a.host, a.port, games=games, db=a.db, countdown=a.countdown, rate=a.rate,
+                      delay=a.delay, steps=a.steps, drop=a.drop, seed=a.seed, log_dir=a.log))
     return 0
 
 

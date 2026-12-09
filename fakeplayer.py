@@ -74,10 +74,18 @@ class Sim:
         return s
 
 
+def winner(score):
+    """As the C64 picks it: the slot with the most, 255 when that is shared (a draw)."""
+    best = max(score)
+    return score.index(best) if score.count(best) == 1 else 255
+
+
 class FakePlayer(asyncio.DatagramProtocol):
     def __init__(self, name="BOT", loss=0.0, jitter=0.0, leave_at=None, corrupt_at=None,
-                 script_seed=None, quiet=False, sums=True, group="", result_at=None):
+                 script_seed=None, quiet=False, sums=True, group="", result_at=None, token=b"",
+                 game=P.ARENA):
         self.report_sums = sums
+        self.token, self.game = token, game
         self.group, self.result_at = group, result_at
         self.lobbies = []                     # every LOBBY heard: (state, seconds, names)
         self.names = None                     # START's
@@ -196,7 +204,7 @@ class FakePlayer(asyncio.DatagramProtocol):
             if loop.time() > give_up:
                 self.say("no game started")
                 return False
-            self.send(P.hello(self.name, self.group))
+            self.send(P.hello(self.name, self.group, self.token, self.game))
             try:
                 await asyncio.wait_for(asyncio.shield(self.started.wait()), 0.25)
             except asyncio.TimeoutError:
@@ -218,10 +226,43 @@ class FakePlayer(asyncio.DatagramProtocol):
             self.send(P.input_msg(self.sim.step, self.joystick, ss, sv))
             if self.result_at is not None and self.sim.step >= self.result_at:
                 k = self.sim.score_at_result
-                self.send(P.result(self.result_at, max(range(P.MAX_PLAYERS), key=lambda i: k[i]), k))
+                self.send(P.result(self.result_at, winner(k), k))
             t += period
             await asyncio.sleep(max(0, t - loop.time()))
         return True
+
+
+class _Ask(asyncio.DatagramProtocol):
+    def __init__(self, want):
+        self.want, self.answer = want, asyncio.get_running_loop().create_future()
+
+    def datagram_received(self, data, addr):
+        t, f = P.parse(data)
+        if t in self.want and not self.answer.done():
+            self.answer.set_result((t, f))
+
+
+async def ask(host, port, msg, want, tries=5):
+    """One request (REGISTER, QUERY, a lone HELLO) and its answer: (type,
+    fields), or (None, None) when none of the tries got one."""
+    loop = asyncio.get_running_loop()
+    tr, pr = await loop.create_datagram_endpoint(lambda: _Ask(want), remote_addr=(host, port))
+    try:
+        for _ in range(tries):
+            tr.sendto(msg)
+            try:
+                return await asyncio.wait_for(asyncio.shield(pr.answer), 1.2)
+            except asyncio.TimeoutError:
+                pass
+        return None, None
+    finally:
+        tr.close()
+
+
+async def register(host, port, name):
+    """name's token (bytes), or None when taken."""
+    t, f = await ask(host, port, P.register(name), (P.KEY,))
+    return f["token"] if t and f["status"] == P.KEY_OK else None
 
 
 def main():
@@ -233,6 +274,8 @@ def main():
     ap.add_argument("--leave-at", type=int)
     ap.add_argument("--corrupt-at", type=int)
     ap.add_argument("--group", default="", help="a group code (default: quick match)")
+    ap.add_argument("--game", default=P.ARENA)
+    ap.add_argument("--token", default="", help="the name's token, hex (default: a guest)")
     ap.add_argument("--result-at", type=int, help="the round ends at this step: send RESULT")
     ap.add_argument("--matches", type=int, default=1)
     ap.add_argument("--no-sums", action="store_true",
@@ -240,7 +283,7 @@ def main():
     a = ap.parse_args()
     host, port = a.relay.rsplit(":", 1)
     p = FakePlayer(a.name, a.loss, a.jitter, a.leave_at, a.corrupt_at, sums=not a.no_sums,
-                   group=a.group, result_at=a.result_at)
+                   group=a.group, result_at=a.result_at, token=bytes.fromhex(a.token), game=a.game)
     asyncio.run(p.run(host, int(port), a.matches))
     if p.sim:
         print(f"[{p.name}] applied {p.sim.step} steps, checksum {p.sim.checksum():04X}, "

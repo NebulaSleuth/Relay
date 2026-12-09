@@ -1,29 +1,45 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Michael Hartman
 
-"""The arena's network protocol: messages between the C64s and the relay.
+"""The relay's network protocol: messages between the C64s and the relay.
+
+The relay serves any lockstep game, the arena first: a HELLO names the game
+(a GAME code) and games.json gives each game its players, step rate and
+the like. Names are one identity across games; statistics are per game.
 
 UDP, one message per datagram, numbers little-endian. The first byte is the
 message type, an ASCII letter. notes/arena.md section 1.6 describes it.
 
-Version 2 (M4: lobbies). A NAME is 8 bytes, A-Z 0-9 "-", padded with $00;
+Version 3 (M5: any game, names with tokens, statistics). A GAME is 4 bytes
+A-Z 0-9 ("ARNA" the arena); a NAME 8 bytes, A-Z 0-9 "-", padded with $00;
 a GROUP 4 bytes, A-Z 0-9, all $00 for quick match (a public lobby); NAMES
 is four NAMEs in slot order ($00s for an empty slot).
 
 Client to relay:
-  H  HELLO    version, NAME, GROUP, token (8; $00s until names have tokens)
+  H  HELLO    version, GAME, NAME, GROUP, token (8; $00s: a guest, whose
+              matches are not recorded; a registered name needs its token)
               (sent every half second until START, also as the lobby's
               keep-alive; after a match it asks for a new lobby)
   I  INPUT    next (2): the first step not yet held in order; input (1);
               sum step (2) and sum (2): a state checksum, step $FFFF = none
-  F  RESULT   step (2) the round ended at, winner (slot), kills (4, slot
-              order), deaths (4; $00s until the game counts them). Sent with
-              every INPUT from the round's end until END
+  F  RESULT   step (2) the round ended at, winner (slot, $FF none), score
+              (4, slot order), other (4): what the game counts (the arena:
+              kills and deaths; games.json names them). Sent with every
+              INPUT from the round's end until END
   B  BYE      leaves the lobby or the game
+  N  REGISTER NAME: asks for the name (M5); answered with KEY
+  Q  QUERY    GAME, page (0-based), NAME (the asker's own line; $00s for none):
+              a page of the leaderboard, answered with PAGE
 
 Relay to client:
   W  WELCOME  version, slot (0-3), max players
-  R  REFUSED  reason (1): 1 full, 2 version, 3 game running, 4 bad name
+  R  REFUSED  reason (1): 1 full, 2 version, 3 game running, 4 bad name,
+              5 the name is registered and the token does not fit,
+              6 no such game
+  K  KEY      status (0 yours: keep the token, 1 taken, 2 bad name), token (8)
+  P  PAGE     page, ranked players (2), rows (1), then rows x ROW, then the
+              asker's own ROW (rank 0: not ranked). ROW: rank (2), NAME,
+              wins (2), score (2), other (2), matches (2): 18 bytes
   L  LOBBY    GROUP, state (0 waiting for players, 1 counting down), seconds
               left, players present (mask), NAMES
   S  START    seed (4), players (mask), step rate (Hz), input delay (steps),
@@ -39,17 +55,21 @@ the leave at that step, so every machine sees it at the same step.
 """
 import struct
 
-VERSION = 2
-NAME_LEN, GROUP_LEN, TOKEN_LEN = 8, 4, 8
+VERSION = 3
+GAME_LEN, NAME_LEN, GROUP_LEN, TOKEN_LEN = 4, 8, 4, 8
+ARENA = "ARNA"
 NAME_CHARS = set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
 MAX_PLAYERS = 4
 ABSENT = 0xFF
 NO_SUM = 0xFFFF
 MAX_STEPS_PER_PACKET = 16
 
-HELLO, INPUT, RESULT, BYE = b"H", b"I", b"F", b"B"
+HELLO, INPUT, RESULT, BYE, REGISTER, QUERY = b"H", b"I", b"F", b"B", b"N", b"Q"
+KEY, PAGE = b"K", b"P"
+KEY_OK, KEY_TAKEN, KEY_BAD = 0, 1, 2
+ROW_LEN = 2 + NAME_LEN + 8
 WELCOME, REFUSED, LOBBY, START, STEPS, DESYNC, END = b"W", b"R", b"L", b"S", b"T", b"D", b"E"
-REFUSE_FULL, REFUSE_VERSION, REFUSE_RUNNING, REFUSE_NAME = 1, 2, 3, 4
+REFUSE_FULL, REFUSE_VERSION, REFUSE_RUNNING, REFUSE_NAME, REFUSE_TAKEN, REFUSE_GAME = 1, 2, 3, 4, 5, 6
 END_STOPPED, END_ROUND, END_MISMATCH, END_TOO_LONG = 1, 2, 3, 4
 LOBBY_WAITING, LOBBY_COUNTDOWN = 0, 1
 
@@ -89,12 +109,53 @@ def clean_group(raw):
     return s.decode()
 
 
-def hello(name, group="", token=b""):
-    return HELLO + bytes([VERSION]) + pad(name, NAME_LEN) + pad(group, GROUP_LEN) + pad(token, TOKEN_LEN)
+def clean_game(raw):
+    """A GAME (bytes) -> str, None when malformed."""
+    s = raw.upper()
+    if len(s) != GAME_LEN or any(c not in NAME_CHARS or c == 0x2D for c in s):
+        return None
+    return s.decode()
 
 
-def result(step, winner, kills, deaths=(0, 0, 0, 0)):
-    return RESULT + struct.pack("<HB4B4B", step & 0xFFFF, winner, *kills, *deaths)
+def hello(name, group="", token=b"", game=ARENA):
+    return (HELLO + bytes([VERSION]) + pad(game, GAME_LEN) + pad(name, NAME_LEN) + pad(group, GROUP_LEN)
+            + pad(token, TOKEN_LEN))
+
+
+def register(name):
+    return REGISTER + pad(name, NAME_LEN)
+
+
+def key(status, token=b""):
+    return KEY + bytes([status]) + pad(token, TOKEN_LEN)
+
+
+def query(page, name="", game=ARENA):
+    return QUERY + pad(game, GAME_LEN) + bytes([page]) + pad(name or b"", NAME_LEN)
+
+
+def row_bytes(row):
+    """row: (rank, name, wins, score, other, matches) or None (rank 0)."""
+    if row is None:
+        return bytes(ROW_LEN)
+    rank, name, wins, score, other, matches = row
+    return struct.pack("<H", rank) + pad(name, NAME_LEN) + struct.pack(
+        "<4H", *(min(v, 0xFFFF) for v in (wins, score, other, matches)))
+
+
+def page(n, total, rows, own):
+    return PAGE + struct.pack("<BHB", n, min(total, 0xFFFF), len(rows)) + b"".join(
+        row_bytes(r) for r in rows) + row_bytes(own)
+
+
+def parse_row(b):
+    rank = struct.unpack("<H", b[:2])[0]
+    wins, score, other, matches = struct.unpack("<4H", b[2 + NAME_LEN:ROW_LEN])
+    return (rank, b[2:2 + NAME_LEN].rstrip(b"\x00").decode("ascii", "replace"), wins, score, other, matches)
+
+
+def result(step, winner, score, other=(0, 0, 0, 0)):
+    return RESULT + struct.pack("<HB4B4B", step & 0xFFFF, winner, *score, *other)
 
 
 def input_msg(nxt, value, sum_step=NO_SUM, total=0):
@@ -141,15 +202,30 @@ def parse(data):
     try:
         if t == HELLO and len(b) >= 1 and b[0] != VERSION:
             return t, {"version": b[0]}                 # (answered with REFUSED)
-        if t == HELLO and len(b) == 1 + NAME_LEN + GROUP_LEN + TOKEN_LEN:
-            return t, {"version": b[0], "name": b[1:1 + NAME_LEN].rstrip(b"\0").decode("ascii", "replace"),
-                       "group": b[1 + NAME_LEN:1 + NAME_LEN + GROUP_LEN], "token": b[1 + NAME_LEN + GROUP_LEN:]}
+        if t == HELLO and len(b) == 1 + GAME_LEN + NAME_LEN + GROUP_LEN + TOKEN_LEN:
+            n0 = 1 + GAME_LEN
+            return t, {"version": b[0], "game": b[1:n0],
+                       "name": b[n0:n0 + NAME_LEN].rstrip(b"\x00").decode("ascii", "replace"),
+                       "group": b[n0 + NAME_LEN:n0 + NAME_LEN + GROUP_LEN], "token": b[n0 + NAME_LEN + GROUP_LEN:]}
         if t == RESULT and len(b) == 11:
             v = struct.unpack("<HB4B4B", b)
-            return t, {"step": v[0], "winner": v[1], "kills": v[2:6], "deaths": v[6:10]}
+            return t, {"step": v[0], "winner": v[1], "score": v[2:6], "other": v[6:10]}
         if t == INPUT and len(b) == 7:
             nxt, value, ss, total = struct.unpack("<HBHH", b)
             return t, {"next": nxt, "input": value, "sum_step": ss, "sum": total}
+        if t == REGISTER and len(b) == NAME_LEN:
+            return t, {"name": b.rstrip(b"\x00").decode("ascii", "replace")}
+        if t == QUERY and len(b) == GAME_LEN + 1 + NAME_LEN:
+            return t, {"game": b[:GAME_LEN], "page": b[GAME_LEN],
+                       "name": b[GAME_LEN + 1:].rstrip(b"\x00").decode("ascii", "replace")}
+        if t == KEY and len(b) == 1 + TOKEN_LEN:
+            return t, {"status": b[0], "token": b[1:]}
+        if t == PAGE and len(b) >= 4:
+            n, total, count = struct.unpack("<BHB", b[:4])
+            if len(b) == 4 + (count + 1) * ROW_LEN:
+                rows = [parse_row(b[4 + i * ROW_LEN:4 + (i + 1) * ROW_LEN]) for i in range(count + 1)]
+                return t, {"page": n, "total": total, "rows": rows[:-1],
+                           "own": rows[-1] if rows[-1][0] else None}
         if t == BYE and not b:
             return t, {}
         if t == WELCOME and len(b) == 3:

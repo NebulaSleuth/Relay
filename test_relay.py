@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Michael Hartman
 
-"""Tests of the arena relay with scripted players on this machine (M1, M4).
+"""Tests of the relay with scripted players on this machine (M1, M4, M5).
 
     python test_relay.py [-v] [name ...]
 
@@ -21,18 +21,26 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import protocol as P
 from relay import Relay, serve
-from fakeplayer import FakePlayer, SUM_EVERY
+from fakeplayer import FakePlayer, SUM_EVERY, ask, register
+from stats import load_games
 
 VERBOSE = "-v" in sys.argv
 RATE = 200
 
 
-async def session(specs, countdown=0.3, steps=0, drop=0.5, seed=0x1234ABCD):
+async def session(specs, countdown=0.3, steps=0, drop=0.5, seed=0x1234ABCD, games=None, before=None,
+                  after=None):
     """specs: one dict per player (FakePlayer's arguments, plus at: seconds
-    before it says HELLO, matches, lobby_timeout). Returns relay, players."""
-    relay = Relay(countdown=countdown, rate=RATE, steps=steps, drop=drop, seed=seed, quiet=not VERBOSE)
+    before it says HELLO, matches, lobby_timeout). before(relay) runs once
+    the relay listens (and may change specs), after(relay) once the players
+    are done, before the relay stops. Returns relay, players (and after's
+    answer as relay.after)."""
+    relay = Relay(games=games, countdown=countdown, rate=RATE, steps=steps, drop=drop, seed=seed,
+                  quiet=not VERBOSE)
     server = asyncio.create_task(serve("127.0.0.1", 0, relay=relay))
     await relay.ready.wait()
+    if before:
+        await before(relay, specs)
     players = []
     for i, s in enumerate(specs):
         s = dict(s)
@@ -47,6 +55,7 @@ async def session(specs, countdown=0.3, steps=0, drop=0.5, seed=0x1234ABCD):
         await p.run("127.0.0.1", relay.port, p.n_matches, p.lt)
 
     await asyncio.gather(*(go(p) for p in players))
+    relay.after = await after(relay) if after else None
     relay.stop.set()
     await asyncio.wait_for(server, 15)
     return relay, players
@@ -235,8 +244,128 @@ async def t_late_joiner():
     return out
 
 
+# --- names, statistics, games (M5) ---------------------------------------------
+async def t_stats():
+    """A and B register and play with their tokens, C as a guest; the agreed
+    match is recorded for A and B only, with their score and the win; the
+    leaderboard comes back over UDP with the asker's own line."""
+    async def before(relay, specs):
+        for s, name in zip(specs, ("A", "B")):
+            s["token"] = await register("127.0.0.1", relay.port, name)
+
+    async def after(relay):
+        for g in relay.games:                       # recorded once its ENDs are out
+            await g.done.wait()
+        return await ask("127.0.0.1", relay.port, P.query(0, "B"), (P.PAGE,))
+
+    relay, ps = await session([{"name": "A", "result_at": 300}, {"name": "B", "result_at": 300},
+                               {"name": "C", "result_at": 300}], countdown=0.5, before=before, after=after)
+    out = one_game(relay)
+    if out:
+        return out
+    g = relay.games[0]
+    if g.end_reason != P.END_ROUND:
+        return [f"the game ended with {g.end_reason}"]
+    _, winner, score, _ = g.result
+    board = relay.stats.board(P.ARENA)
+    names = sorted(r[1] for r in board)
+    if names != ["A", "B"]:
+        out.append(f"recorded {names}, expected A and B (C is a guest)")
+    for r in board:
+        slot = g.names.index(r[1])
+        if (r[2], r[3], r[4]) != (1, int(slot == winner), score[slot]):
+            out.append(f"{r[1]}: matches {r[2]} wins {r[3]} score {r[4]}, expected 1, {int(slot == winner)}, {score[slot]}")
+    t, f = relay.after
+    if t != P.PAGE:
+        out.append("no PAGE for the QUERY")
+    elif [r[1] for r in f["rows"]] != [r[1] for r in board] or not f["own"] or f["own"][1] != "B":
+        out.append(f"PAGE {f}")
+    return out
+
+
+async def t_draw():
+    """A round that ends level (no kills by step 1) has winner 255: both
+    players are recorded with the match and neither with a win."""
+    async def before(relay, specs):
+        for s, name in zip(specs, ("A", "B")):
+            s["token"] = await register("127.0.0.1", relay.port, name)
+
+    async def after(relay):
+        for g in relay.games:
+            await g.done.wait()
+
+    relay, ps = await session([{"name": "A", "result_at": 1}, {"name": "B", "result_at": 1}],
+                              countdown=0.5, before=before, after=after)
+    out = one_game(relay)
+    if out:
+        return out
+    g = relay.games[0]
+    if g.end_reason != P.END_ROUND or g.result[1] != 255:
+        return [f"the game ended with {g.end_reason}, result {g.result}"]
+    board = relay.stats.board(P.ARENA)
+    if sorted((r[1], r[2], r[3]) for r in board) != [("A", 1, 0), ("B", 1, 0)]:
+        out.append(f"board {board}, expected A and B with 1 match and no win")
+    return out
+
+
+async def t_taken():
+    """A registered name: a HELLO without its token, or with another, is
+    refused; registering it again says taken; with its token it plays."""
+    async def before(relay, specs):
+        tok = await register("127.0.0.1", relay.port, "ACE")
+        specs[0]["token"] = tok
+        relay.tries = [
+            await ask("127.0.0.1", relay.port, P.hello("ACE"), (P.REFUSED, P.WELCOME)),
+            await ask("127.0.0.1", relay.port, P.hello("ACE", token=b"12345678"), (P.REFUSED, P.WELCOME)),
+            await ask("127.0.0.1", relay.port, P.register("ACE"), (P.KEY,))]
+    relay, ps = await session([{"name": "ACE"}, {"name": "BOB"}], steps=100, before=before)
+    out = one_game(relay)
+    (t1, f1), (t2, f2), (t3, f3) = relay.tries
+    if t1 != P.REFUSED or f1["reason"] != P.REFUSE_TAKEN:
+        out.append(f"HELLO without the token: {t1} {f1}")
+    if t2 != P.REFUSED or f2["reason"] != P.REFUSE_TAKEN:
+        out.append(f"HELLO with another token: {t2} {f2}")
+    if t3 != P.KEY or f3["status"] != P.KEY_TAKEN:
+        out.append(f"REGISTER again: {t3} {f3}")
+    return out
+
+
+async def t_two_games():
+    """Two games on one relay: each game's players play their own game, with
+    its own settings, and the statistics stay apart."""
+    games = {**load_games(), "DUEL": {"title": "Duel", "players": [2, 2], "rate": 25, "delay": 2,
+                                      "countdown": 20, "max_minutes": 1, "score": "POINTS", "other": "MISSES",
+                                      "rank": ["wins", "score"]}}
+
+    async def before(relay, specs):
+        for s, name in zip(specs, ("A1", "A2", "D1", "D2")):
+            s["token"] = await register("127.0.0.1", relay.port, name)
+    relay, ps = await session([{"name": "A1", "result_at": 200}, {"name": "A2", "result_at": 200},
+                               {"name": "D1", "game": "DUEL", "result_at": 200},
+                               {"name": "D2", "game": "DUEL", "result_at": 200}],
+                              countdown=0.4, games=games, before=before)
+    out = []
+    by_game = {g.game: sorted(n for n in g.names if n) for g in relay.games}
+    if by_game != {"ARNA": ["A1", "A2"], "DUEL": ["D1", "D2"]}:
+        out.append(f"games {by_game}")
+    for game, want in (("ARNA", ["A1", "A2"]), ("DUEL", ["D1", "D2"])):
+        got = sorted(r[1] for r in relay.stats.board(game))
+        if got != want:
+            out.append(f"{game}'s board {got}, expected {want}")
+    return out
+
+
+async def t_unknown_game():
+    async def before(relay, specs):
+        relay.tries = await ask("127.0.0.1", relay.port, P.hello("X", game="ZZZZ"), (P.REFUSED, P.WELCOME))
+    relay, ps = await session([], before=before)
+    t, f = relay.tries
+    return [] if t == P.REFUSED and f["reason"] == P.REFUSE_GAME else [f"HELLO for ZZZZ: {t} {f}"]
+
+
 TESTS = [t_two_clean, t_two_lossy, t_four_lossy, t_desync_found, t_leave,
-         t_countdown, t_groups, t_lobby_leave, t_result_ends, t_rejoin, t_late_joiner]
+         t_countdown, t_groups, t_lobby_leave, t_result_ends, t_rejoin, t_late_joiner,
+         t_stats, t_draw, t_taken, t_two_games, t_unknown_game]
 
 
 def main():

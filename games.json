@@ -1,0 +1,13 @@
+{
+  "ARNA": {
+    "title": "Arena",
+    "players": [2, 4],
+    "rate": 25,
+    "delay": 2,
+    "countdown": 20,
+    "max_minutes": 4,
+    "score": "KILLS",
+    "other": "DEATHS",
+    "rank": ["wins", "score", "-other"]
+  }
+}
