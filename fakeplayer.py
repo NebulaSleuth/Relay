@@ -4,13 +4,17 @@
 
 """A scripted arena player: what a C64 does on the network, in Python.
 
-    python fakeplayer.py [--relay 127.0.0.1:6465] [--name BOT] [--loss 0.1]
-                         [--jitter 0.02] [--leave-at N] [--corrupt-at N]
+    python fakeplayer.py [--relay 127.0.0.1:6465] [--name BOT] [--group CODE]
+                         [--loss 0.1] [--jitter 0.02] [--leave-at N]
+                         [--corrupt-at N] [--result-at N] [--matches N]
 
-Joins the relay, sends a joystick byte (from its own random script) every
-step, applies the relay's steps strictly in order to a small deterministic
-stand-in for the game (Sim), and reports a state checksum every SUM_EVERY
-steps. --loss drops that share of packets both ways and --jitter delays
+Joins the relay (a lobby: QUICK MATCH, or --group's), waits for START,
+sends a joystick byte (from its own random script) every step, applies the
+relay's steps strictly in order to a small deterministic stand-in for the
+game (Sim), and reports a state checksum every SUM_EVERY steps. At
+--result-at its round is over: it sends RESULT (the Sim's scores) until
+END. --matches plays that many games, back to a lobby after each.
+--loss drops that share of packets both ways and --jitter delays
 incoming ones by up to that many seconds, to exercise the relay's resends.
 --leave-at stops answering at that step; --corrupt-at changes its own state
 there, to check that the relay notices.
@@ -72,8 +76,12 @@ class Sim:
 
 class FakePlayer(asyncio.DatagramProtocol):
     def __init__(self, name="BOT", loss=0.0, jitter=0.0, leave_at=None, corrupt_at=None,
-                 script_seed=None, quiet=False, sums=True):
+                 script_seed=None, quiet=False, sums=True, group="", result_at=None):
         self.report_sums = sums
+        self.group, self.result_at = group, result_at
+        self.lobbies = []                     # every LOBBY heard: (state, seconds, names)
+        self.names = None                     # START's
+        self.end_reason = None
         self.name, self.loss, self.jitter = name, loss, jitter
         self.leave_at, self.corrupt_at = leave_at, corrupt_at
         self.script = random.Random(script_seed)
@@ -119,10 +127,14 @@ class FakePlayer(asyncio.DatagramProtocol):
         elif t == P.REFUSED:
             self.refused = f["reason"]
             self.ended.set()
+        elif t == P.LOBBY and self.sim is None:
+            self.lobbies.append((f["state"], f["seconds"], f["names"]))
         elif t == P.START and self.sim is None:
             self.sim = Sim(f["seed"], f["mask"])
             self.slot = f["slot"]
             self.rate = f["rate"]
+            self.names = f["names"]
+            self.start_mask = f["mask"]
             self.say(f"start, seed {f['seed']:08X}, players {f['mask']:04b}")
             self.started.set()
         elif t == P.STEPS and self.sim is not None:
@@ -135,6 +147,8 @@ class FakePlayer(asyncio.DatagramProtocol):
                     break
                 row = self.pending.pop(self.sim.step)
                 self.sim.apply(row)
+                if self.sim.step == self.result_at:
+                    self.sim.score_at_result = tuple(s & 0xFF for s in self.sim.score)
                 self.rows.append(row)
                 if self.corrupt_at is not None and self.sim.step == self.corrupt_at:
                     self.sim.x[0] ^= 1
@@ -146,19 +160,50 @@ class FakePlayer(asyncio.DatagramProtocol):
             if (f["step"], f["mask"]) not in self.desyncs:
                 self.desyncs.append((f["step"], f["mask"]))
                 self.say(f"DESYNC at step {f['step']}, slots {f['mask']:04b}")
-        elif t == P.END:
+        elif t == P.END and self.sim is not None:
+            self.end_reason = f["reason"]
             self.ended.set()
 
-    async def run(self, host, port):
+    def reset(self):
+        """Ready for another match (after END: back to a lobby)."""
+        self.slot = self.sim = self.names = self.end_reason = None
+        self.started, self.ended = asyncio.Event(), asyncio.Event()
+        self.pending, self.sums, self.rows, self.desyncs, self.lobbies = {}, {}, [], [], []
+        self.last_sum = None
+
+    def record(self):
+        return {"slot": self.slot, "names": self.names, "rows": self.rows, "sums": self.sums,
+                "end": self.end_reason, "lobbies": self.lobbies, "desyncs": self.desyncs,
+                "mask": getattr(self, "start_mask", None)}
+
+    async def run(self, host, port, matches=1, lobby_timeout=30.0):
         loop = asyncio.get_running_loop()
         await loop.create_datagram_endpoint(lambda: self, remote_addr=(host, port))
-        while not self.started.is_set() and not self.ended.is_set():   # join
-            self.send(P.hello(self.name))
+        self.matches = []
+        for m in range(matches):
+            if m:
+                self.reset()
+            if not await self.match(loop, lobby_timeout):
+                break
+            self.matches.append(self.record())
+        if self.transport:
+            self.transport.close()
+
+    async def match(self, loop, lobby_timeout):
+        """One lobby and its game; False when it never started."""
+        give_up = loop.time() + lobby_timeout
+        while not self.started.is_set() and not self.ended.is_set():   # the lobby
+            if loop.time() > give_up:
+                self.say("no game started")
+                return False
+            self.send(P.hello(self.name, self.group))
             try:
                 await asyncio.wait_for(asyncio.shield(self.started.wait()), 0.25)
             except asyncio.TimeoutError:
                 pass
-        period = 1 / self.rate if self.sim else 0.04
+        if self.refused is not None:
+            return False
+        period = 1 / self.rate
         t = self.heard = loop.time()
         while not self.ended.is_set():
             if loop.time() - self.heard > 2.0:     # the END may have been lost
@@ -171,10 +216,12 @@ class FakePlayer(asyncio.DatagramProtocol):
                 self.joystick = self.script.randrange(32)
             ss, sv = self.last_sum if self.last_sum and self.report_sums else (P.NO_SUM, 0)
             self.send(P.input_msg(self.sim.step, self.joystick, ss, sv))
+            if self.result_at is not None and self.sim.step >= self.result_at:
+                k = self.sim.score_at_result
+                self.send(P.result(self.result_at, max(range(P.MAX_PLAYERS), key=lambda i: k[i]), k))
             t += period
             await asyncio.sleep(max(0, t - loop.time()))
-        if self.transport:
-            self.transport.close()
+        return True
 
 
 def main():
@@ -185,12 +232,16 @@ def main():
     ap.add_argument("--jitter", type=float, default=0.0)
     ap.add_argument("--leave-at", type=int)
     ap.add_argument("--corrupt-at", type=int)
+    ap.add_argument("--group", default="", help="a group code (default: quick match)")
+    ap.add_argument("--result-at", type=int, help="the round ends at this step: send RESULT")
+    ap.add_argument("--matches", type=int, default=1)
     ap.add_argument("--no-sums", action="store_true",
                     help="report no checksums (playing with real C64s: this Sim is not their game)")
     a = ap.parse_args()
     host, port = a.relay.rsplit(":", 1)
-    p = FakePlayer(a.name, a.loss, a.jitter, a.leave_at, a.corrupt_at, sums=not a.no_sums)
-    asyncio.run(p.run(host, int(port)))
+    p = FakePlayer(a.name, a.loss, a.jitter, a.leave_at, a.corrupt_at, sums=not a.no_sums,
+                   group=a.group, result_at=a.result_at)
+    asyncio.run(p.run(host, int(port), a.matches))
     if p.sim:
         print(f"[{p.name}] applied {p.sim.step} steps, checksum {p.sim.checksum():04X}, "
               f"desyncs {len(p.desyncs)}")
