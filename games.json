@@ -9,5 +9,16 @@
     "score": "KILLS",
     "other": "DEATHS",
     "rank": ["wins", "score", "-other"]
+  },
+  "RACR": {
+    "title": "X-Racer",
+    "players": [2, 4],
+    "rate": 25,
+    "delay": 1,
+    "countdown": 10,
+    "max_minutes": 6,
+    "score": "POINTS",
+    "other": "PODIUMS",
+    "rank": ["score", "wins", "-matches"]
   }
 }

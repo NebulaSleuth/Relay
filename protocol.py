@@ -27,7 +27,12 @@ Client to relay:
               kills and deaths; games.json names them). Sent with every
               INPUT from the round's end until END
   B  BYE      leaves the lobby or the game
-  N  REGISTER NAME: asks for the name (M5); answered with KEY
+  N  REGISTER NAME: asks for the name (M5); answered with KEY.
+              Or RENAME: new NAME, old NAME, the old name's token (24 bytes):
+              the old name's profile and results take the new name if it is
+              free (KEY 0, the same token; KEY 1 taken, 2 bad name). A repeat
+              (the new name's token already) is KEY 0 again; an old name that
+              is not the asker's is a plain REGISTER of the new one
   Q  QUERY    GAME, page (0-based), NAME (the asker's own line; $00s for none):
               a page of the leaderboard, answered with PAGE
 
@@ -126,6 +131,10 @@ def register(name):
     return REGISTER + pad(name, NAME_LEN)
 
 
+def rename(new, old, token):
+    return REGISTER + pad(new, NAME_LEN) + pad(old, NAME_LEN) + pad(token, TOKEN_LEN)
+
+
 def key(status, token=b""):
     return KEY + bytes([status]) + pad(token, TOKEN_LEN)
 
@@ -215,6 +224,10 @@ def parse(data):
             return t, {"next": nxt, "input": value, "sum_step": ss, "sum": total}
         if t == REGISTER and len(b) == NAME_LEN:
             return t, {"name": b.rstrip(b"\x00").decode("ascii", "replace")}
+        if t == REGISTER and len(b) == 2 * NAME_LEN + TOKEN_LEN:     # (RENAME)
+            return t, {"name": b[:NAME_LEN].rstrip(b"\x00").decode("ascii", "replace"),
+                       "old": b[NAME_LEN:2 * NAME_LEN].rstrip(b"\x00").decode("ascii", "replace"),
+                       "token": b[2 * NAME_LEN:]}
         if t == QUERY and len(b) == GAME_LEN + 1 + NAME_LEN:
             return t, {"game": b[:GAME_LEN], "page": b[GAME_LEN],
                        "name": b[GAME_LEN + 1:].rstrip(b"\x00").decode("ascii", "replace")}

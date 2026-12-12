@@ -96,6 +96,7 @@ class Lobby:
 
     def remove(self, addr, why):
         p = self.players.pop(addr)
+        self.server.where.pop(addr, None)            # (so it can HELLO again)
         self.server.log("lobby_leave", group=self.group, name=p.name, why=why)
         if len(self.players) < self.min_players:
             self.deadline = None
@@ -414,7 +415,6 @@ class Relay(asyncio.DatagramProtocol):
                 at.leave(p, "bye")
         elif isinstance(at, Lobby) and t == P.BYE:
             at.remove(addr, "bye")
-            del self.where[addr]
 
     def on_hello(self, addr, f, at, p):
         if f["version"] != P.VERSION:
@@ -447,14 +447,25 @@ class Relay(asyncio.DatagramProtocol):
         self.transport.sendto(P.welcome(p.slot, P.MAX_PLAYERS), addr)
 
     def on_register(self, addr, f):
+        name = P.clean_name(f["name"])
+        good = name is not None and name == f["name"].upper()
+        if good and "old" in f and self.stats.check(name, f["token"]) == "ok":
+            self.transport.sendto(P.key(P.KEY_OK, bytes(f["token"])), addr)
+            return                                  # (a RENAME done already, its KEY lost)
         now = time.monotonic()
         if now - self.last_register.get(addr, -REGISTER_EVERY) < REGISTER_EVERY:
             return                                  # (the C64 asks again)
         self.last_register[addr] = now
-        name = P.clean_name(f["name"])
-        if name is None or name != f["name"].upper():
+        if not good:
             self.transport.sendto(P.key(P.KEY_BAD), addr)
             return
+        old = P.clean_name(f["old"]) if "old" in f else None
+        if old:
+            done = self.stats.rename(old, f["token"], name)
+            if done is not None:
+                self.log("rename", old=old, name=name, ok=done, addr=f"{addr[0]}:{addr[1]}")
+                self.transport.sendto(P.key(P.KEY_OK, bytes(f["token"])) if done else P.key(P.KEY_TAKEN), addr)
+                return                              # (else: a plain REGISTER of the new name)
         token = self.stats.register(name)
         self.log("register", name=name, ok=token is not None, addr=f"{addr[0]}:{addr[1]}")
         self.transport.sendto(P.key(P.KEY_OK, token) if token else P.key(P.KEY_TAKEN), addr)

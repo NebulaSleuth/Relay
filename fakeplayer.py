@@ -242,11 +242,13 @@ class _Ask(asyncio.DatagramProtocol):
             self.answer.set_result((t, f))
 
 
-async def ask(host, port, msg, want, tries=5):
+async def ask(host, port, msg, want, tries=5, local=None):
     """One request (REGISTER, QUERY, a lone HELLO) and its answer: (type,
-    fields), or (None, None) when none of the tries got one."""
+    fields), or (None, None) when none of the tries got one. local: the
+    (host, port) to send from."""
     loop = asyncio.get_running_loop()
-    tr, pr = await loop.create_datagram_endpoint(lambda: _Ask(want), remote_addr=(host, port))
+    tr, pr = await loop.create_datagram_endpoint(lambda: _Ask(want), remote_addr=(host, port),
+                                                 local_addr=local)
     try:
         for _ in range(tries):
             tr.sendto(msg)

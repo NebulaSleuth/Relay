@@ -363,9 +363,75 @@ async def t_unknown_game():
     return [] if t == P.REFUSED and f["reason"] == P.REFUSE_GAME else [f"HELLO for ZZZZ: {t} {f}"]
 
 
+async def t_rename():
+    """RENAME (a REGISTER with the old NAME and its token): to a taken name
+    KEY 1; to a free one KEY 0 with the same token, and the profile and its
+    results move; a repeat KEY 0 again; with a token not the old name's a
+    plain REGISTER of the new name; a bad new name KEY 2."""
+    async def before(relay, specs):
+        port = relay.port
+        tok = await register("127.0.0.1", port, "ACE")
+        await register("127.0.0.1", port, "BOB")
+        relay.stats.record(P.ARENA, "", 100, 25, [{"name": "ACE", "slot": 0, "score": 3, "other": 1,
+                                                    "win": True, "steps": 100, "registered": True}])
+        async def ren(new, old, t):
+            return (await ask("127.0.0.1", port, P.rename(new, old, t), (P.KEY,)))[1]
+        relay.tries = [tok, await ren("BOB", "ACE", tok), await ren("CAT", "ACE", tok),
+                       await ren("CAT", "ACE", tok), await ren("DOG", "CAT", bytes(8)),
+                       await ren("D G", "CAT", tok)]
+    relay, ps = await session([], before=before)
+    tok, taken, done, again, other, bad = relay.tries
+    out = []
+    if taken["status"] != P.KEY_TAKEN:
+        out.append(f"to a taken name: {taken}")
+    if done["status"] != P.KEY_OK or bytes(done["token"]) != tok:
+        out.append(f"rename: {done}")
+    if again["status"] != P.KEY_OK or bytes(again["token"]) != tok:
+        out.append(f"repeat: {again}")
+    if other["status"] != P.KEY_OK or bytes(other["token"]) == tok:
+        out.append(f"a token not the old name's: {other}, expected a new registration")
+    if bad["status"] != P.KEY_BAD:
+        out.append(f"a bad new name: {bad}")
+    st = relay.stats
+    if (st.check("CAT", tok), st.check("ACE", tok), st.check("BOB", tok)) != ("ok", "guest", "taken"):
+        out.append(f"profiles: CAT {st.check('CAT', tok)}, ACE {st.check('ACE', tok)}")
+    board = [(r[1], r[2]) for r in st.board(P.ARENA)]
+    if board != [("CAT", 1)]:
+        out.append(f"board {board}, expected CAT with ACE's match")
+    return out
+
+
+async def t_lobby_rejoin():
+    """A lobby player dropped as silent can say HELLO again from the same
+    address and is welcomed into the lobby again."""
+    async def before(relay, specs):
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("127.0.0.1", 0))
+        me = s.getsockname()
+        s.close()
+        hello = P.hello("SOLO")
+        first = await ask("127.0.0.1", relay.port, hello, (P.WELCOME, P.REFUSED), local=me)
+        await asyncio.sleep(relay.drop + 0.6)       # silent: dropped from the lobby
+        gone = not any(lb.players for lb in relay.lobbies)
+        second = await ask("127.0.0.1", relay.port, hello, (P.WELCOME, P.REFUSED), local=me)
+        relay.tries = first, gone, second
+    relay, ps = await session([], before=before)
+    (t1, _), gone, (t2, _) = relay.tries
+    out = []
+    if t1 != P.WELCOME:
+        out.append(f"first HELLO: {t1}")
+    if not gone:
+        out.append("not dropped from the lobby")
+    if t2 != P.WELCOME:
+        out.append(f"HELLO after the drop: {t2}, expected WELCOME")
+    return out
+
+
 TESTS = [t_two_clean, t_two_lossy, t_four_lossy, t_desync_found, t_leave,
          t_countdown, t_groups, t_lobby_leave, t_result_ends, t_rejoin, t_late_joiner,
-         t_stats, t_draw, t_taken, t_two_games, t_unknown_game]
+         t_stats, t_draw, t_taken, t_two_games, t_unknown_game,
+         t_rename, t_lobby_rejoin]
 
 
 def main():

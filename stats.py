@@ -94,6 +94,18 @@ class Stats:
         self.db.commit()
         return token
 
+    def rename(self, old, token, new):
+        """True renamed (the profile and its results), False the new name
+        taken, None the old name not registered or the token not its."""
+        if self.check(old, token) != "ok":
+            return None
+        with self.db:
+            if self.db.execute("SELECT 1 FROM players WHERE name = ?", (new,)).fetchone():
+                return False
+            self.db.execute("UPDATE players SET name = ? WHERE name = ?", (new, old))
+            self.db.execute("UPDATE results SET name = ? WHERE name = ?", (new, old))
+        return True
+
     def check(self, name, token):
         """'ok' (registered, the token fits), 'guest' (not registered) or 'taken'."""
         row = self.db.execute("SELECT token_hash FROM players WHERE name = ?", (name,)).fetchone()
