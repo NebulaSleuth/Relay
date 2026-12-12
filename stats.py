@@ -10,6 +10,9 @@
                                                          (tests, and builds
                                                          before the menus)
 
+The games are games.json's and the approved ones in the registry
+(--registry, default registry.db), as the relay has them.
+
 A name is one identity in every game: registered once, it gets a random
 8-byte token, and the database keeps only the token's SHA-256. A match is
 recorded, under its game, for the registered players in it: their score
@@ -157,9 +160,27 @@ class Stats:
         return rows[n * PAGE_ROWS:(n + 1) * PAGE_ROWS], len(rows), own
 
 
+def catalog(games=GAMES, registry=None):
+    """games.json's games and the registry's approved ones (games.json wins
+    a clash), as the relay has them."""
+    own = load_games(games)
+    if not registry or not Path(registry).exists():
+        return own
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from registry import Registry
+    reg = Registry(registry)
+    try:
+        return {**reg.games("approved"), **own}
+    finally:
+        reg.close()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--db", default=str(DEFAULT_DB))
+    ap.add_argument("--games", default=str(GAMES))
+    ap.add_argument("--registry", default=str(Path(__file__).resolve().parent / "registry.db"),
+                    help="the approved third-party games (registry.py)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("board")
     b.add_argument("game", nargs="?", default="ARNA")
@@ -170,7 +191,7 @@ def main():
     r = sub.add_parser("register")
     r.add_argument("name")
     a = ap.parse_args()
-    st = Stats(a.db)
+    st = Stats(a.db, catalog(a.games, a.registry))
     if a.cmd == "register":
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import protocol as P

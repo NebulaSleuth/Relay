@@ -230,10 +230,90 @@ groups, lobby_leave, result_ends, rejoin, late_joiner.
 - Tests rename and lobby_rejoin (lobby_rejoin fails without the fix);
   18 of 18 pass.
 
+## Registration of third-party games (2026-12-12) [6.12]
+
+The relay is open to other people's games, but a game has to be
+registered first. Decided with the user on 2026-12-12: a request message
+and local approval, pending games may test in private groups, and no
+protocol version bump.
+
+- **Asking.** A game (or its developer's PC) sends REQUEST "G": version
+  (1), GAME (4), title (16, printable ASCII, padded with `$00`), fewest
+  and most players (1 each, 2-4), step rate (1, 1-50 Hz), input delay (1,
+  0-8 steps): 25 bytes after the type. The relay answers STATUS "A": GAME
+  (4), status (1): 0 registered, 1 pending, 2 denied, 3 bad request (a
+  code not 4 of upper-case A-Z 0-9, or settings out of range), 4 too many
+  pending requests (100 in all, 3 from one address). A REQUEST of another
+  version gets REFUSED 2, whatever its length. One REQUEST a second from
+  an IP address, whatever its port; repeats are dropped, so the asker
+  resends until an answer comes. The answer (6 bytes) is smaller than the
+  request, so a forged REQUEST cannot be used for reflection. A forged
+  sender can still fill the pending list from many addresses; the address
+  check of 6.11 is what stops that, so the relay is not announced before
+  it.
+- **The first request for a code wins.** A REQUEST for a code the registry
+  has already answers that code's state and changes nothing; only the
+  operator changes a pending game's settings (at approve). The credential
+  is the code itself: a C64 program cannot keep a secret key, so none is
+  issued.
+- **Pending.** A pending game may play in private lobbies (HELLO with a
+  GROUP code), with the settings it asked for and the defaults for the
+  rest (countdown 20 s, at most 10 minutes, counts SCORE and OTHER, ranked
+  by wins, score, fewest other). A quick-match HELLO for it, and a QUERY,
+  get the new REFUSED 7 (awaits approval). Its matches are not recorded
+  (logged as event=unrecorded), even for registered names, so nothing is
+  on a leaderboard before approval. Whether a match is recorded is decided
+  when its lobby opens, with the settings it plays by: a lobby opened
+  while pending stays unrecorded after an approval. A waiting lobby of a
+  game that is denied or removed closes, and its players get REFUSED 6; a
+  match of a game denied while it plays is not recorded.
+- **Approving.** On the relay's machine, `python registry.py` (no network
+  admin endpoint): `list [pending|approved|denied]`, `show CODE`,
+  `approve CODE [settings]` (the settings flags change any value first:
+  `--title --players MIN MAX --rate --delay --countdown --max-minutes
+  --score --other --rank=KEY,KEY`; the rank with "=", as in
+  `--rank=score,wins,-matches`), `deny CODE`, `remove CODE` (the code is
+  free to request again) and `add CODE --title T --players MIN MAX --rate
+  HZ --delay STEPS [settings]` (approved at once, for a request that came
+  by forum or mail). An approved game is a game
+  like those in `games.json`: quick match, statistics, a leaderboard. A
+  denied code is refused like an unknown one (REFUSED 6) and its REQUESTs
+  answer 2. The codes in `games.json` (ARNA, RACR) are the operator's own:
+  their REQUESTs answer 0, and `approve` and `add` refuse them.
+- **The store.** `registry.db` (SQLite, `--registry`, beside the relay by
+  default, not in git): one row a code with its status, its settings in
+  `games.json`'s form, when it was requested and decided, and where from
+  (`udp <address>` or `operator`). The relay reads the approved and pending
+  games from it every `--refresh` seconds (2), at start, and whenever a
+  REQUEST shows that its copy is out of date, so `registry.py` works
+  while the relay runs; a new request is in effect at once. The relay's
+  games are `games.json`'s plus the approved ones; `games.json` wins a
+  clash (logged once as event=registry_clash: `registry.py --games` may
+  name another file). The file is in WAL mode, so reading never waits for
+  a writer; the relay waits at most 0.2 s for a write lock. A registry it
+  cannot read (locked, damaged) is logged as event=registry_error and the
+  relay keeps the games it had; a REQUEST it cannot store gets no answer
+  (the asker repeats it). `stats.py` reads the approved games too
+  (`--registry`), so its boards match the relay's.
+- **Protocol version.** Stays 3. REQUEST is a new message that shipped
+  games never send, and REFUSED 7 goes only to a HELLO or QUERY for a
+  pending code, which ARNA and RACR never are, so Arena and X-Racer see no
+  change. A new game is written against version 3 with REQUEST, STATUS
+  and REFUSED 7.
+- Tests request, pending_play (fails if a pending game gets quick match
+  or is recorded), approve (every `registry.py` command on the registry
+  file of a running relay, QUERY and `stats.py` on the approved game),
+  request_limits (one a second per IP, 3 pending per address, the askers
+  forgotten), lobby_change (a lobby of a denied game closes; one opened
+  while pending stays unrecorded) and registry_broken (a game plays on
+  while the registry cannot be read). A mirrored review (2026-12-12) found
+  the `--rank` and `add` command-line bugs, the unhandled registry errors
+  and the per-port limit, fixed here; 24 of 24 pass.
+
 ## Hardening for an open relay (planned, M7) [6.11]
 
-Anyone may use the relay: no sign-up beyond a name, no allow-list. What
-it must stop, most important first.
+Anyone may use the relay with a registered game (6.12): no sign-up
+beyond a name for players. What it must stop, most important first.
 
 1. Being used against others (reflection). UDP's sender address can be
    forged, so a request sent "from" a victim makes the relay answer the

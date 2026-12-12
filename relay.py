@@ -7,7 +7,8 @@ C64s with the relay as the clock, for any game games.json lists (the arena
 first).
 
     python relay.py [--port 6465] [--games games.json] [--db arena.db]
-                    [--countdown S] [--steps 0] [--log DIR]
+                    [--registry registry.db] [--countdown S] [--steps 0]
+                    [--log DIR]
 
 A player says HELLO with a game, a name (and its token, or none for a
 guest) and a group code (none for QUICK MATCH) and goes into a lobby of
@@ -26,6 +27,9 @@ A player silent for --drop seconds has left. --steps ends every game after
 that many steps (tests; 0: when the round is over). A match whose results
 agreed is recorded in the statistics (--db) for its registered players;
 REGISTER gives a new name its token, QUERY a page of a game's leaderboard.
+A third-party game asks to be registered with REQUEST and is pending until
+the operator approves it (registry.py; the relay reads the registry every
+--refresh seconds): a pending game plays only in GROUP lobbies, unrecorded.
 Each game's log and replay go to --log. docs/relay.md (from Arena's notes/arena.md, sections 1.6 and 6)
 has the protocol.
 """
@@ -36,18 +40,24 @@ import itertools
 import json
 import random
 import socket
+import sqlite3
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import protocol as P
+from registry import Registry
 from stats import Stats, load_games
 
 END_REPEATS, END_EVERY = 10, 0.2        # the END, sent 10 times 0.2 s apart
 LOBBY_EVERY = 0.5                       # a LOBBY to each player this often
 RESULT_WAIT = 3.0                       # after the first RESULT, seconds to wait for the rest
 REGISTER_EVERY = 1.0                    # one REGISTER a second from an address
+REQUEST_EVERY = 1.0                     # one REQUEST a second from an IP address (any port)
+REGISTRY_TIMEOUT = 0.2                  # the longest the relay waits for a lock on registry.db
+STATUS_OF = {"approved": P.STATUS_REGISTERED, "pending": P.STATUS_PENDING, "new": P.STATUS_PENDING,
+             "denied": P.STATUS_DENIED, "bad": P.STATUS_BAD, "full": P.STATUS_FULL}
 
 
 class Player:
@@ -67,6 +77,7 @@ class Lobby:
     def __init__(self, server, game, group):
         self.server, self.game, self.group = server, game, group     # group "" = public
         self.cfg = server.cfg(game)
+        self.ranked = game in server.catalog       # (a pending game's matches are not recorded)
         self.min_players = self.cfg["players"][0]
         self.max_players = min(self.cfg["players"][1], P.MAX_PLAYERS)
         self.players = {}              # addr -> Player
@@ -124,9 +135,10 @@ class Lobby:
 class Game:
     """One match: the lockstep of M1-M3, for the lobby's players."""
 
-    def __init__(self, server, gid, game, players, seed):
-        self.server, self.gid, self.game = server, gid, game
-        cfg = server.cfg(game)
+    def __init__(self, server, gid, game, players, seed, cfg, ranked=True):
+        """cfg and ranked: the lobby's, from when it opened, so a match plays
+        with the settings of the status it is recorded under."""
+        self.server, self.gid, self.game, self.ranked = server, gid, game, ranked
         self.rate, self.delay, self.limit = cfg["rate"], cfg["delay"], server.steps
         self.max_steps = int(cfg["max_minutes"] * 60 * cfg["rate"])
         self.seed = seed
@@ -326,6 +338,10 @@ class Game:
         """An agreed match into the statistics, for its registered players."""
         if self.end_reason != P.END_ROUND or self.result is None:
             return
+        if not self.ranked or self.game not in self.server.catalog:
+            self.log("unrecorded", why="the game is not registered" if self.ranked
+                     else "the game awaited approval when its lobby opened")
+            return
         _, winner, score, other = self.result
         mid = self.server.stats.record(self.game, self.group, len(self.history), self.rate, [
             {"name": p.name, "slot": p.slot, "score": score[p.slot], "other": other[p.slot],
@@ -347,14 +363,25 @@ class Game:
 class Relay(asyncio.DatagramProtocol):
     """Every lobby and game, on one socket."""
 
-    def __init__(self, games=None, db=":memory:", countdown=None, rate=None, delay=None, steps=0, drop=3.0,
-                 seed=None, log_dir=None, quiet=False):
-        self.catalog = games if games is not None else load_games()     # game code -> settings
+    def __init__(self, games=None, db=":memory:", registry=":memory:", refresh=2.0, countdown=None, rate=None,
+                 delay=None, steps=0, drop=3.0, seed=None, log_dir=None, quiet=False, max_pending=None,
+                 max_per_source=None, request_every=REQUEST_EVERY):
+        self.own = dict(games if games is not None else load_games())  # games.json: the operator's games
+        self.catalog = dict(self.own)  # game code -> settings: games.json's and the approved
+        self.pending = {}              # game code -> settings: requested, not yet approved
+        self.clash = []                # registry codes games.json has too (logged once)
+        self.registry_errors = 0       # reads and writes of registry.db that failed (logged)
+        self.registry = Registry(registry, timeout=REGISTRY_TIMEOUT)
+        self.refresh, self.next_refresh = refresh, 0
+        self.limits = {k: v for k, v in (("max_pending", max_pending), ("max_per_source", max_per_source))
+                       if v is not None}
+        self.request_every = request_every
         self.overrides = {k: v for k, v in (("countdown", countdown), ("rate", rate), ("delay", delay))
                           if v is not None}
         self.stats = Stats(db, self.catalog)
         self.steps, self.drop, self.seed, self.quiet = steps, drop, seed, quiet
         self.last_register = {}        # addr -> time
+        self.last_request = {}         # IP address -> time
         self.log_dir = log_dir
         self.stamp = time.strftime("%Y%m%d-%H%M%S")
         self.lobbies = []
@@ -368,9 +395,51 @@ class Relay(asyncio.DatagramProtocol):
         if log_dir:
             Path(log_dir).mkdir(parents=True, exist_ok=True)
             self.log_file = open(Path(log_dir) / f"arena-{self.stamp}-server.log", "w", encoding="utf-8")
+        self.read_registry()
+
+    def close(self):
+        """The databases and the log (once the relay and its games are done)."""
+        self.registry.close()
+        self.stats.db.close()
+        if self.log_file:
+            self.log_file.close()
 
     def cfg(self, game):
-        return {**self.catalog[game], **self.overrides}
+        return {**(self.catalog.get(game) or self.pending[game]), **self.overrides}
+
+    def read_registry(self):
+        """The approved and the pending games, as the registry has them now
+        (the operator changes it with registry.py while the relay runs). A
+        registry that cannot be read (locked, damaged) leaves everything as
+        it was, logged; the next refresh tries again. A waiting lobby of a
+        game no longer approved or pending is closed (REFUSED 6)."""
+        try:
+            approved, pending = self.registry.games("approved"), self.registry.games("pending")
+        except (sqlite3.Error, ValueError) as e:     # (ValueError: a settings row that is not JSON)
+            self.registry_errors += 1
+            self.log("registry_error", error=str(e))
+            return False
+        clash = sorted(c for c in (*approved, *pending) if c in self.own)
+        if clash and clash != self.clash:           # (registry.py's --games may be another file)
+            self.log("registry_clash", games=clash, why="games.json has these codes; its settings are used")
+        self.clash = clash
+        catalog = {**{c: s for c, s in approved.items() if c not in self.own}, **self.own}
+        if catalog != self.catalog:
+            self.log("registry", games=sorted(catalog))
+            self.catalog.clear()                    # (in place: Stats holds the same dict)
+            self.catalog.update(catalog)
+        self.pending = {c: s for c, s in pending.items() if c not in self.catalog}
+        for lb in list(self.lobbies):
+            if lb.game not in self.catalog and lb.game not in self.pending:
+                self.close_lobby(lb, "the game is no longer registered or pending")
+        return True
+
+    def close_lobby(self, lb, why):
+        for p in lb.players.values():
+            self.transport.sendto(P.refused(P.REFUSE_GAME), p.addr)
+            self.where.pop(p.addr, None)
+        self.lobbies.remove(lb)
+        self.log("lobby_closed", game=lb.game, group=lb.group or "public", players=len(lb.players), why=why)
 
     def log(self, event, quiet=False, **kw):
         kw = {"t": round(time.monotonic(), 3), "event": event, **kw}
@@ -406,6 +475,8 @@ class Relay(asyncio.DatagramProtocol):
             self.on_register(addr, f)
         elif t == P.QUERY:
             self.on_query(addr, f)
+        elif t == P.REQUEST:
+            self.on_request(addr, f)
         elif isinstance(at, Game) and p and p.gone_at is None and not at.done.is_set():
             if t == P.INPUT:
                 at.on_input(p, f)
@@ -428,12 +499,15 @@ class Relay(asyncio.DatagramProtocol):
             self.transport.sendto(P.welcome(p.slot, P.MAX_PLAYERS), addr)
             return
         game = P.clean_game(f["game"])
-        if game not in self.catalog:
+        if game not in self.catalog and game not in self.pending:
             self.transport.sendto(P.refused(P.REFUSE_GAME), addr)
             return
         name, group = P.clean_name(f["name"]), P.clean_group(f["group"])
         if name is None or group is None:
             self.transport.sendto(P.refused(P.REFUSE_NAME), addr)
+            return
+        if game not in self.catalog and not group:      # pending: private lobbies only
+            self.transport.sendto(P.refused(P.REFUSE_PENDING), addr)
             return
         who = self.stats.check(name, f["token"])
         if who == "taken":
@@ -473,12 +547,47 @@ class Relay(asyncio.DatagramProtocol):
     def on_query(self, addr, f):
         game = P.clean_game(f["game"])
         if game not in self.catalog:
-            self.transport.sendto(P.refused(P.REFUSE_GAME), addr)
+            self.transport.sendto(P.refused(P.REFUSE_PENDING if game in self.pending else P.REFUSE_GAME), addr)
             return
         rows, total, own = self.stats.page(game, f["page"], P.clean_name(f["name"]) if f["name"] else None)
         def short(r):
             return None if r is None else (r[0], r[1], r[3], r[4], r[5], r[2])
         self.transport.sendto(P.page(f["page"], total, [short(r) for r in rows], short(own)), addr)
+
+    def on_request(self, addr, f):
+        """A game asks to be registered: STATUS (6 bytes, smaller than the
+        request) with its code's state; a new code becomes pending. One
+        REQUEST a second from an IP address, whatever its port; the registry
+        takes at most 3 pending requests from one address."""
+        now, ip = time.monotonic(), addr[0]
+        if now - self.last_request.get(ip, -self.request_every) < self.request_every:
+            return                                  # (the asker repeats it)
+        self.last_request[ip] = now
+        if f["version"] != P.VERSION:
+            self.transport.sendto(P.refused(P.REFUSE_VERSION), addr)
+            return
+        game = P.clean_game(f["game"])
+        if game is None or game != bytes(f["game"]).decode("ascii", "replace"):
+            self.transport.sendto(P.status(f["game"], P.STATUS_BAD), addr)
+            return
+        if game in self.own:
+            st = "approved"
+        else:
+            settings = {"title": f["title"], "players": f["players"], "rate": f["rate"], "delay": f["delay"]}
+            try:
+                st, settings = self.registry.request(game, settings, f"udp {ip}", **self.limits)
+            except (sqlite3.Error, ValueError) as e:
+                self.registry_errors += 1
+                self.log("registry_error", error=str(e), game=game)
+                return                              # (no answer: the asker repeats it)
+            if st == "new":
+                self.pending[game] = settings
+            cached = "approved" if game in self.catalog else "pending" if game in self.pending else "denied"
+            if st in ("approved", "pending", "denied") and st != cached:
+                self.read_registry()                # (registry.py changed it since the last refresh)
+        title = "".join(c if " " <= c <= "~" else "?" for c in f["title"])
+        self.log("request", game=game, title=title, status=st, addr=f"{ip}:{addr[1]}")
+        self.transport.sendto(P.status(game, STATUS_OF[st]), addr)
 
     def lobby_for(self, game, group):
         for lb in self.lobbies:
@@ -497,7 +606,7 @@ class Relay(asyncio.DatagramProtocol):
                 del self.where[p.addr]
             return
         seed = self.seed if self.seed is not None else random.getrandbits(32)
-        g = Game(self, next(self.gids), lobby.game, players, seed)
+        g = Game(self, next(self.gids), lobby.game, players, seed, lobby.cfg, lobby.ranked)
         g.group, g.counting_from, g.started_at = lobby.group, lobby.counting_from, time.monotonic()
         self.games.append(g)
         for p in players:
@@ -516,6 +625,12 @@ class Relay(asyncio.DatagramProtocol):
         """The lobbies' clock; returns when stop is set (or until() is true)."""
         while not self.stop.is_set():
             now = time.monotonic()
+            if now >= self.next_refresh:
+                self.read_registry()
+                self.next_refresh = now + self.refresh
+                for seen, every in ((self.last_request, self.request_every), (self.last_register, REGISTER_EVERY)):
+                    for k in [k for k, t in seen.items() if now - t >= every]:
+                        del seen[k]                 # (only the limit needs them)
             for lb in list(self.lobbies):
                 if not lb.players:
                     self.lobbies.remove(lb)
@@ -568,6 +683,9 @@ def main():
     ap.add_argument("--port", type=int, default=6465)
     ap.add_argument("--games", default=str(Path(__file__).resolve().parent / "games.json"))
     ap.add_argument("--db", default=str(Path(__file__).resolve().parent / "arena.db"), help="the statistics")
+    ap.add_argument("--registry", default=str(Path(__file__).resolve().parent / "registry.db"),
+                    help="the third-party games: requested, approved, denied (registry.py)")
+    ap.add_argument("--refresh", type=float, default=2.0, help="seconds between reads of the registry")
     ap.add_argument("--countdown", type=float, help="every game's countdown, seconds (default: games.json's)")
     ap.add_argument("--rate", type=int, help="every game's steps a second (default: games.json's)")
     ap.add_argument("--delay", type=int, help="every game's input delay, steps (default: games.json's)")
@@ -577,9 +695,14 @@ def main():
     ap.add_argument("--log", default=str(Path(__file__).resolve().parent / "logs"))
     a = ap.parse_args()
     games = load_games(a.games)
-    print(f"relay on UDP {a.host}:{a.port}: games {', '.join(games)}, statistics in {a.db}")
-    asyncio.run(serve(a.host, a.port, games=games, db=a.db, countdown=a.countdown, rate=a.rate,
-                      delay=a.delay, steps=a.steps, drop=a.drop, seed=a.seed, log_dir=a.log))
+    print(f"relay on UDP {a.host}:{a.port}: games {', '.join(games)}, statistics in {a.db}, "
+          f"registry in {a.registry}")
+    relay = Relay(games=games, db=a.db, registry=a.registry, refresh=a.refresh, countdown=a.countdown,
+                  rate=a.rate, delay=a.delay, steps=a.steps, drop=a.drop, seed=a.seed, log_dir=a.log)
+    try:
+        asyncio.run(serve(a.host, a.port, relay=relay))
+    finally:
+        relay.close()
     return 0
 
 

@@ -14,7 +14,11 @@ all checksums agree, and the relay saw the desyncs and leaves it should
 starts, and how it ends.
 """
 import asyncio
+import socket
+import sqlite3
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -29,14 +33,15 @@ RATE = 200
 
 
 async def session(specs, countdown=0.3, steps=0, drop=0.5, seed=0x1234ABCD, games=None, before=None,
-                  after=None):
+                  after=None, **relay_kw):
     """specs: one dict per player (FakePlayer's arguments, plus at: seconds
     before it says HELLO, matches, lobby_timeout). before(relay) runs once
     the relay listens (and may change specs), after(relay) once the players
     are done, before the relay stops. Returns relay, players (and after's
     answer as relay.after)."""
+    relay_kw.setdefault("request_every", 0)        # (every test asks from 127.0.0.1)
     relay = Relay(games=games, countdown=countdown, rate=RATE, steps=steps, drop=drop, seed=seed,
-                  quiet=not VERBOSE)
+                  quiet=not VERBOSE, **relay_kw)
     server = asyncio.create_task(serve("127.0.0.1", 0, relay=relay))
     await relay.ready.wait()
     if before:
@@ -428,10 +433,328 @@ async def t_lobby_rejoin():
     return out
 
 
+# --- registration of third-party games (6.12) ----------------------------------
+def status(answer):
+    t, f = answer
+    return f["status"] if t == P.STATUS else (t, f)
+
+
+async def t_request():
+    """REQUEST: a new code is pending, and stays pending when asked again
+    (with other settings too); games.json's codes are registered; a bad
+    code or bad settings, bad request; another version REFUSED 2; past the
+    pending limit, too many; a denied code denied; an approved one
+    registered. Every answer is smaller than the request."""
+    async def before(relay, specs):
+        port = relay.port
+        async def req(*a, **kw):
+            msg = P.request(*a, **kw)
+            t, f = await ask("127.0.0.1", port, msg, (P.STATUS, P.REFUSED))
+            relay.sizes.append((len(msg), len(P.status("XXXX", 0)) if t == P.STATUS else 2))
+            return t, f
+        relay.sizes = []
+        relay.tries = {
+            "new": status(await req("TST1", "Test One", (2, 4), 25, 2)),
+            "again": status(await req("TST1", "Other", (2, 2), 50, 0)),
+            "own": status(await req("ARNA", "Arena", (2, 4), 25, 2)),
+            "lower": status(await req("tst2", "Test", (2, 4), 25, 2)),
+            "players": status(await req("TST3", "Test", (1, 4), 25, 2)),
+            "rate": status(await req("TST4", "Test", (2, 4), 0, 2)),
+            "title": status(await req("TST5", "", (2, 4), 25, 2)),
+            "version": await req("TST6", "Test", (2, 4), 25, 2, version=P.VERSION + 1),
+            "v4": await ask("127.0.0.1", port, P.REQUEST + bytes([P.VERSION + 1]) + bytes(40),
+                            (P.STATUS, P.REFUSED)),
+            "second": status(await req("TST7", "Test", (2, 2), 25, 2)),
+            "full": status(await req("TST8", "Test", (2, 2), 25, 2)),
+        }
+        relay.registry.decide("TST1", "denied")
+        relay.registry.decide("TST7", "approved")
+        relay.read_registry()
+        relay.tries["denied"] = status(await req("TST1", "Test One", (2, 4), 25, 2))
+        relay.tries["approved"] = status(await req("TST7", "Test", (2, 2), 25, 2))
+    relay, ps = await session([], before=before, max_pending=2)
+    want = {"new": P.STATUS_PENDING, "again": P.STATUS_PENDING, "own": P.STATUS_REGISTERED,
+            "lower": P.STATUS_BAD, "players": P.STATUS_BAD, "rate": P.STATUS_BAD, "title": P.STATUS_BAD,
+            "version": (P.REFUSED, {"reason": P.REFUSE_VERSION}), "second": P.STATUS_PENDING,
+            "v4": (P.REFUSED, {"reason": P.REFUSE_VERSION}),
+            "full": P.STATUS_FULL, "denied": P.STATUS_DENIED, "approved": P.STATUS_REGISTERED}
+    out = [f"{k}: {relay.tries[k]}, expected {v}" for k, v in want.items() if relay.tries[k] != v]
+    s = relay.registry.get("TST1")
+    if s and s[1]["title"] != "Test One":
+        out.append(f"a second REQUEST changed the pending settings: {s[1]}")
+    out += [f"answer of {b} bytes to a request of {a}" for a, b in relay.sizes if b >= a]
+    if set(relay.catalog) != {"ARNA", "RACR", "TST7"}:
+        out.append(f"catalog {sorted(relay.catalog)}")
+    return out
+
+
+async def t_pending_play():
+    """A pending game: a quick-match HELLO and a QUERY get REFUSED 7; two
+    registered players in a group play a match with its requested settings,
+    and nothing is recorded; an unknown code is still REFUSED 6."""
+    async def before(relay, specs):
+        port = relay.port
+        relay.tries = [await ask("127.0.0.1", port, P.request("PEND", "Pending", (2, 3), 25, 1), (P.STATUS,))]
+        for s, name in zip(specs, ("A", "B")):
+            s["token"] = await register("127.0.0.1", port, name)
+        relay.tries += [
+            await ask("127.0.0.1", port, P.hello("X", game="PEND"), (P.REFUSED, P.WELCOME)),
+            await ask("127.0.0.1", port, P.query(0, game="PEND"), (P.REFUSED, P.PAGE)),
+            await ask("127.0.0.1", port, P.hello("X", game="NOPE", group="AB12"), (P.REFUSED, P.WELCOME))]
+
+    async def after(relay):
+        for g in relay.games:
+            await g.done.wait()
+    relay, ps = await session([{"name": "A", "game": "PEND", "group": "AB12", "result_at": 200},
+                               {"name": "B", "game": "PEND", "group": "AB12", "result_at": 200}],
+                              countdown=0.4, before=before, after=after)
+    (t0, f0), (t1, f1), (t2, f2), (t3, f3) = relay.tries
+    out = []
+    if t0 != P.STATUS or f0["status"] != P.STATUS_PENDING:
+        out.append(f"REQUEST: {t0} {f0}")
+    if t1 != P.REFUSED or f1["reason"] != P.REFUSE_PENDING:
+        out.append(f"quick match for a pending game: {t1} {f1}")
+    if t2 != P.REFUSED or f2["reason"] != P.REFUSE_PENDING:
+        out.append(f"QUERY for a pending game: {t2} {f2}")
+    if t3 != P.REFUSED or f3["reason"] != P.REFUSE_GAME:
+        out.append(f"HELLO for an unknown game: {t3} {f3}")
+    if len(relay.games) != 1:
+        return out + [f"{len(relay.games)} games, expected 1"]
+    g = relay.games[0]
+    if (g.game, g.group, g.end_reason) != ("PEND", "AB12", P.END_ROUND):
+        out.append(f"game {g.game} group {g.group} ended {g.end_reason}")
+    if g.delay != 1:
+        out.append(f"input delay {g.delay}, expected the requested 1")
+    if relay.stats.board("PEND") or relay.stats.db.execute("SELECT COUNT(*) FROM matches").fetchone()[0]:
+        out.append("a pending game's match was recorded")
+    return out
+
+
+async def t_request_limits():
+    """One REQUEST a second from an IP address, whatever its source port (a
+    second one at once is not answered); at most 2 (here) pending from one
+    address, then too many; the relay forgets the askers once the second
+    is over."""
+    async def before(relay, specs):
+        a, b = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
+
+        async def req(sk, code):                    # (one datagram, from a socket that stays open)
+            def once():
+                sk.settimeout(0.8)
+                sk.sendto(P.request(code, "Test", (2, 2), 25, 2), ("127.0.0.1", relay.port))
+                try:
+                    return status(P.parse(sk.recv(64)))
+                except socket.timeout:
+                    return None
+            return await asyncio.to_thread(once)
+        try:
+            r = [await req(a, "LIM1"), await req(a, "LIM2"), await req(b, "LIM2")]
+            await asyncio.sleep(1.1)
+            r.append(await req(b, "LIM2"))
+            await asyncio.sleep(1.1)
+            r.append(await req(a, "LIM3"))
+            await asyncio.sleep(1.1 + relay.refresh)
+            r.append(dict(relay.last_request))
+            relay.tries = r
+        finally:
+            a.close()
+            b.close()
+    relay, ps = await session([], before=before, request_every=1.0, max_per_source=2, refresh=0.3)
+    first, same_port, other_port, later, third, seen = relay.tries
+    out = []
+    if first != P.STATUS_PENDING:
+        out.append(f"first REQUEST: {first}")
+    if same_port is not None or other_port is not None:
+        out.append(f"a second REQUEST within the second was answered: {same_port} {other_port}")
+    if later != P.STATUS_PENDING:
+        out.append(f"a REQUEST a second later: {later}")
+    if third != P.STATUS_FULL:
+        out.append(f"a third pending REQUEST from one address: {third}, expected too many")
+    if seen:
+        out.append(f"the relay still keeps {seen}")
+    return out
+
+
+async def t_lobby_change():
+    """Lobbies of games whose status changes while they wait: PEND is
+    denied, and its lobby closes with REFUSED 6 and never plays; LATE is
+    approved, and its match (opened while pending) plays and is not
+    recorded, even for registered names."""
+    async def before(relay, specs):
+        port = relay.port
+        for code in ("PEND", "LATE"):                # (2-4 players: two count down, not start at once)
+            await ask("127.0.0.1", port, P.request(code, code.title(), (2, 4), 25, 2), (P.STATUS,))
+        for s, name in zip(specs, ("A", "B", "C", "D")):
+            s["token"] = await register("127.0.0.1", port, name)
+
+        async def change():
+            await asyncio.sleep(0.6)                # (both lobbies are counting down)
+            relay.registry.decide("PEND", "denied")
+            relay.registry.decide("LATE", "approved")
+            relay.read_registry()
+        relay.changer = asyncio.create_task(change())
+
+    async def after(relay):
+        for g in relay.games:
+            await g.done.wait()
+    relay, ps = await session([{"name": "A", "game": "PEND", "group": "G1", "lobby_timeout": 4, "result_at": 150},
+                               {"name": "B", "game": "PEND", "group": "G1", "lobby_timeout": 4, "result_at": 150},
+                               {"name": "C", "game": "LATE", "group": "G2", "result_at": 150},
+                               {"name": "D", "game": "LATE", "group": "G2", "result_at": 150}],
+                              countdown=1.5, before=before, after=after)
+    out = []
+    if [p.refused for p in ps[:2]] != [P.REFUSE_GAME] * 2 or ps[0].matches or ps[1].matches:
+        out.append(f"PEND's players: refused {[p.refused for p in ps[:2]]}, matches "
+                   f"{[len(p.matches) for p in ps[:2]]}")
+    games = [(g.game, g.end_reason) for g in relay.games]
+    if games != [("LATE", P.END_ROUND)]:
+        return out + [f"games {games}, expected LATE's alone, round over"]
+    if relay.stats.board("LATE"):
+        out.append("LATE's match, opened while pending, was recorded")
+    return out
+
+
+async def t_registry_broken():
+    """registry.db cannot be read for a while (locked, damaged): the relay
+    logs it and keeps its games as they were; a game in progress plays on;
+    a REQUEST then is not answered (the asker repeats it); afterwards all
+    works again."""
+    class Broken:
+        def __init__(self, reg):
+            self.reg, self.broken = reg, False
+
+        def __getattr__(self, name):
+            attr = getattr(self.reg, name)
+            if self.broken and name in ("games", "request", "get"):
+                def fail(*a, **kw):
+                    raise sqlite3.OperationalError("database is locked")
+                return fail
+            return attr
+
+    async def before(relay, specs):
+        relay.registry = Broken(relay.registry)
+
+        async def breaking():
+            await asyncio.sleep(0.8)                # (the game is running)
+            relay.registry.broken = True
+            relay.during = await ask("127.0.0.1", relay.port, P.request("NEWG", "New", (2, 2), 25, 2),
+                                     (P.STATUS,), tries=1)
+            relay.catalog_during = sorted(relay.catalog)
+            await asyncio.sleep(0.8)
+            relay.registry.broken = False
+            relay.after_req = await ask("127.0.0.1", relay.port, P.request("NEWG", "New", (2, 2), 25, 2),
+                                        (P.STATUS,))
+        relay.breaker = asyncio.create_task(breaking())
+
+    async def after(relay):
+        await relay.breaker
+    relay, ps = await session([{}, {}], steps=600, refresh=0.1, before=before, after=after)
+    out = one_game(relay) or same_game(relay.games[0], ps)
+    if not relay.registry_errors:
+        out.append("no registry error was seen")
+    if relay.during != (None, None):
+        out.append(f"a REQUEST while broken: {relay.during}")
+    if relay.catalog_during != ["ARNA", "RACR"]:
+        out.append(f"games while broken {relay.catalog_during}")
+    if status(relay.after_req) != P.STATUS_PENDING:
+        out.append(f"a REQUEST afterwards: {relay.after_req}")
+    return out
+
+
+async def t_approve():
+    """The operator's command, on the registry file the relay is using,
+    while the relay runs: list, approve (with changed settings, a rank with
+    a "fewest" key), deny, add (which needs players, rate and delay), show,
+    remove (the code can be requested again); within a refresh the relay
+    has it all: the approved game has quick match, its match is recorded,
+    QUERY pages its board and stats.py sees its settings; the denied one is
+    refused like an unknown game."""
+    import stats
+    with tempfile.TemporaryDirectory() as tmp:
+        reg = str(Path(tmp) / "registry.db")
+        here = Path(__file__).resolve().parent
+
+        def cli(*args):
+            return subprocess.run([sys.executable, str(here / "registry.py"), "--db", reg, *args],
+                                  capture_output=True, text=True)
+
+        async def before(relay, specs):
+            port = relay.port
+            for code in ("GOOD", "EVIL", "GONE"):
+                await ask("127.0.0.1", port, P.request(code, code.title(), (2, 4), 25, 2), (P.STATUS,))
+            for s, name in zip(specs, ("A", "B")):
+                s["token"] = await register("127.0.0.1", port, name)
+            relay.cli = {
+                "list": cli("list", "pending"),
+                "approve": cli("approve", "GOOD", "--countdown", "5", "--score", "points",
+                               "--rank=score,-other"),
+                "deny": cli("deny", "EVIL"),
+                "own": cli("approve", "ARNA"),
+                "none": cli("approve", "NONE"),
+                "add_short": cli("add", "NEWG", "--title", "New"),
+                "add": cli("add", "NEWG", "--title", "New", "--players", "2", "2", "--rate", "30", "--delay", "1"),
+                "show": cli("show", "GOOD"),
+                "remove": cli("remove", "GONE"),
+            }
+            await asyncio.sleep(relay.refresh + 0.3)
+            relay.tries = [
+                await ask("127.0.0.1", port, P.request("GOOD", "Good", (2, 4), 25, 2), (P.STATUS,)),
+                await ask("127.0.0.1", port, P.hello("X", game="EVIL", group="AB12"), (P.REFUSED, P.WELCOME)),
+                await ask("127.0.0.1", port, P.request("GONE", "Gone", (2, 4), 25, 2), (P.STATUS,)),
+                sorted(relay.catalog)]
+
+        async def after(relay):
+            for g in relay.games:
+                await g.done.wait()
+            return (await ask("127.0.0.1", relay.port, P.query(0, game="GOOD"), (P.PAGE, P.REFUSED)),
+                    stats.catalog(registry=reg).get("GOOD"))
+        relay, ps = await session([{"name": "A", "game": "GOOD", "result_at": 200},
+                                   {"name": "B", "game": "GOOD", "result_at": 200}],
+                                  countdown=0.4, before=before, after=after, registry=reg, refresh=0.5)
+        try:
+            out = []
+            c = relay.cli
+            if "GOOD" not in c["list"].stdout or "EVIL" not in c["list"].stdout:
+                out.append(f"list pending: {c['list'].stdout!r} {c['list'].stderr!r}")
+            for k in ("approve", "deny", "add", "show", "remove"):
+                if c[k].returncode:
+                    out.append(f"{k}: {c[k].stderr!r}")
+            for k in ("own", "none", "add_short"):
+                if c[k].returncode == 0:
+                    out.append(f"{k} succeeded: {c[k].stdout!r}")
+            if '"-other"' not in c["show"].stdout:
+                out.append(f"show GOOD: {c['show'].stdout!r}")
+            (t1, f1), (t2, f2), (t3, f3), cat = relay.tries
+            if t1 != P.STATUS or f1["status"] != P.STATUS_REGISTERED:
+                out.append(f"REQUEST after approval: {t1} {f1}")
+            if t2 != P.REFUSED or f2["reason"] != P.REFUSE_GAME:
+                out.append(f"HELLO for a denied game: {t2} {f2}")
+            if t3 != P.STATUS or f3["status"] != P.STATUS_PENDING:
+                out.append(f"REQUEST for a removed code: {t3} {f3}")
+            if cat != ["ARNA", "GOOD", "NEWG", "RACR"]:
+                out.append(f"games {cat}")
+            g = relay.catalog.get("GOOD", {})
+            if (g.get("score"), g.get("rank"), g.get("countdown")) != ("POINTS", ["score", "-other"], 5):
+                out.append(f"approved settings {g}")
+            if len(relay.games) != 1 or relay.games[0].group != "":
+                return out + [f"games {[(g.game, g.group) for g in relay.games]}, expected one quick match"]
+            if sorted(r[1] for r in relay.stats.board("GOOD")) != ["A", "B"]:
+                out.append(f"GOOD's board {relay.stats.board('GOOD')}")
+            (tq, fq), from_stats = relay.after
+            if tq != P.PAGE or sorted(r[1] for r in fq["rows"]) != ["A", "B"]:
+                out.append(f"QUERY for GOOD: {tq} {fq}")
+            if not from_stats or from_stats.get("score") != "POINTS":
+                out.append(f"stats.py's GOOD {from_stats}")
+            return out
+        finally:
+            relay.close()                           # (so the folder can go)
+
+
 TESTS = [t_two_clean, t_two_lossy, t_four_lossy, t_desync_found, t_leave,
          t_countdown, t_groups, t_lobby_leave, t_result_ends, t_rejoin, t_late_joiner,
          t_stats, t_draw, t_taken, t_two_games, t_unknown_game,
-         t_rename, t_lobby_rejoin]
+         t_rename, t_lobby_rejoin, t_request, t_pending_play, t_approve, t_request_limits,
+         t_lobby_change, t_registry_broken]
 
 
 def main():

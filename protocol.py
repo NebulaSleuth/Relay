@@ -35,12 +35,20 @@ Client to relay:
               is not the asker's is a plain REGISTER of the new one
   Q  QUERY    GAME, page (0-based), NAME (the asker's own line; $00s for none):
               a page of the leaderboard, answered with PAGE
+  G  REQUEST  version, GAME, title (16, ASCII, padded with $00), fewest and
+              most players (1 each), step rate (Hz), input delay (steps):
+              asks for GAME to be registered (a third-party game; the
+              operator approves it). Answered with STATUS (REFUSED 2 for
+              another version)
 
 Relay to client:
   W  WELCOME  version, slot (0-3), max players
   R  REFUSED  reason (1): 1 full, 2 version, 3 game running, 4 bad name,
               5 the name is registered and the token does not fit,
-              6 no such game
+              6 no such game, 7 the game awaits approval (HELLO: it may
+              play only with a GROUP code; QUERY: it has no leaderboard)
+  A  STATUS   GAME, status (1): 0 registered, 1 pending (awaits approval),
+              2 denied, 3 bad request, 4 too many pending requests
   K  KEY      status (0 yours: keep the token, 1 taken, 2 bad name), token (8)
   P  PAGE     page, ranked players (2), rows (1), then rows x ROW, then the
               asker's own ROW (rank 0: not ranked). ROW: rank (2), NAME,
@@ -69,12 +77,15 @@ ABSENT = 0xFF
 NO_SUM = 0xFFFF
 MAX_STEPS_PER_PACKET = 16
 
-HELLO, INPUT, RESULT, BYE, REGISTER, QUERY = b"H", b"I", b"F", b"B", b"N", b"Q"
-KEY, PAGE = b"K", b"P"
+HELLO, INPUT, RESULT, BYE, REGISTER, QUERY, REQUEST = b"H", b"I", b"F", b"B", b"N", b"Q", b"G"
+KEY, PAGE, STATUS = b"K", b"P", b"A"
+TITLE_LEN = 16
+STATUS_REGISTERED, STATUS_PENDING, STATUS_DENIED, STATUS_BAD, STATUS_FULL = 0, 1, 2, 3, 4
 KEY_OK, KEY_TAKEN, KEY_BAD = 0, 1, 2
 ROW_LEN = 2 + NAME_LEN + 8
 WELCOME, REFUSED, LOBBY, START, STEPS, DESYNC, END = b"W", b"R", b"L", b"S", b"T", b"D", b"E"
 REFUSE_FULL, REFUSE_VERSION, REFUSE_RUNNING, REFUSE_NAME, REFUSE_TAKEN, REFUSE_GAME = 1, 2, 3, 4, 5, 6
+REFUSE_PENDING = 7
 END_STOPPED, END_ROUND, END_MISMATCH, END_TOO_LONG = 1, 2, 3, 4
 LOBBY_WAITING, LOBBY_COUNTDOWN = 0, 1
 
@@ -141,6 +152,15 @@ def key(status, token=b""):
 
 def query(page, name="", game=ARENA):
     return QUERY + pad(game, GAME_LEN) + bytes([page]) + pad(name or b"", NAME_LEN)
+
+
+def request(game, title, players, rate, delay, version=VERSION):
+    return (REQUEST + bytes([version]) + pad(game, GAME_LEN) + pad(title, TITLE_LEN)
+            + bytes([players[0], players[1], rate, delay]))
+
+
+def status(game, st):
+    return STATUS + pad(game, GAME_LEN) + bytes([st])
 
 
 def row_bytes(row):
@@ -231,6 +251,15 @@ def parse(data):
         if t == QUERY and len(b) == GAME_LEN + 1 + NAME_LEN:
             return t, {"game": b[:GAME_LEN], "page": b[GAME_LEN],
                        "name": b[GAME_LEN + 1:].rstrip(b"\x00").decode("ascii", "replace")}
+        if t == REQUEST and len(b) >= 1 and b[0] != VERSION:
+            return t, {"version": b[0]}                 # (answered with REFUSED, any length)
+        if t == REQUEST and len(b) == 1 + GAME_LEN + TITLE_LEN + 4:
+            n0 = 1 + GAME_LEN + TITLE_LEN
+            return t, {"version": b[0], "game": b[1:1 + GAME_LEN],
+                       "title": b[1 + GAME_LEN:n0].rstrip(b"\x00").decode("ascii", "replace"),
+                       "players": [b[n0], b[n0 + 1]], "rate": b[n0 + 2], "delay": b[n0 + 3]}
+        if t == STATUS and len(b) == GAME_LEN + 1:
+            return t, {"game": b[:GAME_LEN].decode("ascii", "replace"), "status": b[GAME_LEN]}
         if t == KEY and len(b) == 1 + TOKEN_LEN:
             return t, {"status": b[0], "token": b[1:]}
         if t == PAGE and len(b) >= 4:

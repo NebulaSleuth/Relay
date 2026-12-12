@@ -40,55 +40,32 @@ written, and the deploy notes are in the repo.
 
 ## Where it stands
 
-- **Code:** nothing has been written for this task yet. The last code
-  change is `30bf39d` (X-Racer's `RACR` entry in `games.json`, `RENAME`,
-  the lobby rejoin fix), which was the VIC-X worktree's uncommitted work.
-  `python test_relay.py` passes 18 of 18.
-- **Already true today:** the relay refuses any GAME code not in
-  `games.json` with `REFUSED 6` (no such game). Every game's settings
-  (players, rate, delay, countdown, scoring) come from `games.json`.
-  Default port: UDP 6465 (`relay.py --port`).
-- **Runtime files:** `arena.db` (players, tokens, statistics) and `logs/`
-  in this folder came from the old VIC-X worktree. git ignores both.
-  `arena.db` holds real tokens: never commit or publish it.
-
-## Open decisions (ask the user; nothing is decided yet)
-
-The previous session asked these, with its recommendation first. The
-user had not answered when the relay moved. (Its first question, where to
-build, is settled: here.)
-
-1. **How a third-party game gets registered.** Arena and X-Racer keep
-   working unchanged in every option.
-   - *Request message and approval (recommended):* a new optional
-     `G` REQUEST datagram (code, title, players, rate) puts the game in
-     a pending list. The operator approves or denies it with a local
-     command on the VM (no network admin endpoint). A pending game is
-     refused with a new `REFUSED 7` (awaiting approval). The credential
-     is the approved 4-character GAME code.
-   - *Forum or email request only:* no new wire message. Developers ask
-     on the forum and the operator adds the code with a command. Unknown
-     codes keep getting `REFUSED 6`.
-   - *Code plus a secret game key:* approval also issues an 8-byte key
-     that new games send in HELLO. It's weak (a key in a C64 program
-     isn't secret) and adds a new HELLO form. ARNA and RACR would be
-     exempt.
-2. **Whether a pending game can test on the hosted relay.**
-   - *Private groups, nothing recorded (recommended):* a pending game may
-     play in private lobbies (a GROUP code) with no statistics, so
-     developers can test before approval.
-   - *Refused until approved:* developers test against their own relay.
-3. **Protocol version.** A new message or refusal code changes the wire
-   protocol. Check with the user whether it bumps the version (Arena and
-   X-Racer send version 3), and how old clients treat an unknown REFUSED
-   reason.
+- **Decided (2026-12-12, the user took the recommendations):** a REQUEST
+  datagram and local approval; pending games may test in private groups,
+  unrecorded; no protocol version bump (stays 3); registration first, the
+  hardening (6.11) next, before the hosted relay is announced.
+- **Part 1, registration: built, tested and reviewed (`/dev:mirrored-review`;
+  its findings fixed), not yet committed.**
+  `registry.py` (the store, `registry.db`, and the operator's command
+  line), REQUEST/STATUS and REFUSED 7 in `protocol.py` and `relay.py`,
+  tests request, pending_play, approve, request_limits, lobby_change and
+  registry_broken. The design is
+  [docs/relay.md](docs/relay.md) section 6.12.
+- **Part 2, the public guide, and part 3, the deploy notes: not started.**
+  The guide must document REQUEST, STATUS and REFUSED 7 as in 6.12. A
+  small PC script that sends a REQUEST would help developers there.
+- **Already true before this work:** the relay refuses any GAME code it
+  does not know with `REFUSED 6`. Default port: UDP 6465.
+- **Runtime files:** `arena.db` (players, tokens, statistics),
+  `registry.db` (game requests) and `logs/` in this folder. git ignores
+  them. `arena.db` holds real tokens: never commit or publish it.
 
 ## Related work to keep in view
 
 - **Hardening (docs/relay.md 6.11, planned M7):** the address check with a
   cookie against reflection, flood limits, name rules and bans, and
   statistics sanity. An open, publicly documented relay makes these more
-  urgent. Ask the user whether they come before or with registration.
+  urgent. Decided: after registration, before the relay is announced.
 - **Clients:** the C64 side is in the game repos, not here:
   Arena's `src/arena_core.inc` (github.com/NebulaSleuth/Arena) and
   X-Racer's copy in `src/racer.s` (github.com/NebulaSleuth/X-Racer).

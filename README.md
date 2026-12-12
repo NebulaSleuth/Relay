@@ -26,6 +26,10 @@ UDP through the Ultimate's command interface.
   match, the names of its two result counts and how its leaderboard ranks.
   Lobbies are per game, so games never meet. Any game that plays in
   lockstep with one input byte per player per step can be added there.
+- **Registration of other games.** A third-party game asks with a REQUEST
+  datagram and is pending: it may play in private groups, unrecorded,
+  until the operator approves it with `registry.py`. Then it has quick
+  match, statistics and a leaderboard like the games in `games.json`.
 
 Games that use it:
 
@@ -46,7 +50,8 @@ The protocol, the design and the deployment notes are in
 | `relay.py` | the server |
 | `protocol.py` | the message encoding (shared by the server, the fake players and the tests) |
 | `stats.py` | the statistics database; also a command line for it |
-| `games.json` | the games the relay hosts |
+| `games.json` | the operator's own games |
+| `registry.py` | third-party games: the registry the relay reads, and the operator's command line |
 | `fakeplayer.py` | a fake C64 player speaking the same protocol, for tests |
 | `test_relay.py` | the tests |
 
@@ -57,7 +62,9 @@ Python 3, standard library only (tested with Python 3.13).
     python relay.py                  # UDP port 6465, games.json, arena.db, logs/
 
 Options: `--host`, `--port`, `--games FILE`, `--db FILE` (default
-`arena.db` beside the relay), `--log DIR` (default `logs/` beside the
+`arena.db` beside the relay), `--registry FILE` (default `registry.db`
+beside the relay), `--refresh S` (how often the relay reads the
+registry), `--log DIR` (default `logs/` beside the
 relay), `--drop S` (seconds of silence before a player has left), and for
 testing `--countdown S`, `--rate HZ`, `--delay STEPS`, `--steps N`,
 `--seed N`. See `python relay.py --help`.
@@ -65,8 +72,14 @@ testing `--countdown S`, `--rate HZ`, `--delay STEPS`, `--steps N`,
 The statistics from the command line:
 
     python stats.py board [GAME] [PAGE]
-    python stats.py show NAME
+    python stats.py show NAME            (--registry: the approved games' settings too)
     python stats.py register NAME
+
+Requests from other games, while the relay runs:
+
+    python registry.py list pending
+    python registry.py approve CODE [--countdown S --score WORD --rank=score,-other ...]
+    python registry.py deny CODE
 
 A fake player against a running relay:
 
@@ -80,7 +93,7 @@ A fake player against a running relay:
 They run the relay and fake players over UDP on this machine, with packet
 loss and jitter, and check that every player applied exactly the relay's
 steps, desyncs and leaves are found, lobbies, groups, results, statistics,
-names and renames work. About 3 minutes; 18 tests.
+names, renames and game registration work. About 3 minutes; 24 tests.
 
 ## License
 
