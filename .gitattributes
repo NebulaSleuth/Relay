@@ -1,0 +1,2 @@
+# Keep every file byte for byte as committed, whatever core.autocrlf says.
+* -text
