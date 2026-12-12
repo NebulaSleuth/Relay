@@ -240,17 +240,22 @@ protocol version bump.
 - **Asking.** A game (or its developer's PC) sends REQUEST "G": version
   (1), GAME (4), title (16, printable ASCII, padded with `$00`), fewest
   and most players (1 each, 2-4), step rate (1, 1-50 Hz), input delay (1,
-  0-8 steps): 25 bytes after the type. The relay answers STATUS "A": GAME
+  0-8 steps), COOKIE (8, protocol 4, see 6.13): 33 bytes after the type.
+  The relay answers STATUS "A": GAME
   (4), status (1): 0 registered, 1 pending, 2 denied, 3 bad request (a
   code not 4 of upper-case A-Z 0-9, or settings out of range), 4 too many
   pending requests (100 in all, 3 from one address). A REQUEST of another
   version gets REFUSED 2, whatever its length. One REQUEST a second from
-  an IP address, whatever its port; repeats are dropped, so the asker
-  resends until an answer comes. The answer (6 bytes) is smaller than the
-  request, so a forged REQUEST cannot be used for reflection. A forged
-  sender can still fill the pending list from many addresses; the address
-  check of 6.11 is what stops that, so the relay is not announced before
-  it.
+  an IP address, whatever its port (and one with a cookie); repeats are
+  dropped, so the asker resends until an answer comes.
+- **The address check (6.13).** A new code is stored only with a valid
+  cookie: a REQUEST for a code the registry does not have, with usable
+  settings and no valid cookie, gets CHALLENGE, and the asker sends it
+  again with the cookie and gets its STATUS. A forged sender never sees
+  the cookie, so it cannot store codes in another's name or fill the
+  pending list from addresses it does not own. REQUESTs for codes the
+  registry has, and bad ones, are answered at once (STATUS 6 bytes,
+  smaller than the 34-byte REQUEST).
 - **The first request for a code wins.** A REQUEST for a code the registry
   has already answers that code's state and changes nothing; only the
   operator changes a pending game's settings (at approve). The credential
@@ -306,9 +311,56 @@ protocol version bump.
   request_limits (one a second per IP, 3 pending per address, the askers
   forgotten), lobby_change (a lobby of a denied game closes; one opened
   while pending stays unrecorded) and registry_broken (a game plays on
-  while the registry cannot be read). A mirrored review (2026-12-12) found
-  the `--rank` and `add` command-line bugs, the unhandled registry errors
-  and the per-port limit, fixed here; 24 of 24 pass.
+  while the registry cannot be read), challenge (no code stored without a
+  valid cookie: none, another address's, or an old one). A mirrored review
+  (2026-12-12) found the `--rank` and `add` command-line bugs, the
+  unhandled registry errors and the per-port limit, fixed here; 25 of 25
+  pass (27 of 27 with protocol 4, 6.13).
+
+## Protocol version 4: the address check (2026-12-12) [6.13]
+
+Item 1 of 6.11, built. UDP's sender address can be forged, so until now
+a request sent "from" a victim made the relay answer the victim with
+more than was sent (a 14-byte QUERY drew a 203-byte PAGE; a HELLO drew a
+WELCOME, then a LOBBY every half second; two forged HELLOs started a
+game that streamed STEPS), and it could register names, join lobbies or
+store games in another's name.
+
+- **Wire.** HELLO, REGISTER (and RENAME), QUERY and REQUEST end with
+  COOKIE (8 bytes; `$00`s for none). New: CHALLENGE "C" COOKIE (9 bytes,
+  smaller than every request: HELLO 34, REGISTER 17, RENAME 33, QUERY 22,
+  REQUEST 34). HELLO and REQUEST carry version 4; REGISTER and QUERY
+  have no version byte, so their length says it (REGISTER 9/25 bytes
+  version 3, 17/33 version 4; QUERY 14 and 22). Nothing else changed:
+  INPUT, RESULT and BYE are only taken from players in a lobby or game,
+  and WELCOME answers with the HELLO's version.
+- **The check.** A HELLO that would join a lobby, a REGISTER, a RENAME, a
+  QUERY, and a REQUEST that would store a new code, are served only with
+  a valid cookie. Anything else gets CHALLENGE, and nothing is done. A
+  player already in a lobby or game is not checked again (its HELLOs are
+  its keep-alive). The client keeps the latest cookie, sends it in each
+  request, and takes a new one whenever a CHALLENGE comes; the first
+  request of a session costs one round trip.
+- **The cookie.** HMAC-SHA256 of the IP address and the minute, keyed
+  with 16 random bytes made at each start, its first 8 bytes. The relay
+  stores nothing; a cookie is good in its minute and the next (one to
+  two minutes), from the IP address it was made for (any port, so a
+  household behind one router shares it). A restart makes every cookie
+  invalid: the next request gets a CHALLENGE and goes on.
+- **Version 3, for now.** Arena and X-Racer send version 3 until their
+  next release. The relay serves version 3 unchecked as before (with
+  3's reflection exposure) unless it runs with `--v4-only`, which answers
+  every version 3 HELLO, REGISTER, RENAME and QUERY with REFUSED 2. Turn
+  `--v4-only` on once both games ship version 4, and before the hosted
+  relay is announced. REQUEST is version 4 only.
+- **For the games.** `relaynotes.md` in the Arena and X-Racer repos (and
+  VEXAR's, for when it joins) says what each must change.
+  `python fakeplayer.py --version 3` speaks the old protocol, for tests.
+- Tests address_check (no cookie, another address's, or an old one:
+  CHALLENGE only and nothing done; with the cookie each is served; a
+  lobby player is challenged once) and v3 (version 3 plays, registers
+  and queries; `--v4-only` refuses it). All the other tests speak
+  version 4.
 
 ## Hardening for an open relay (planned, M7) [6.11]
 
@@ -329,6 +381,7 @@ beyond a name for players. What it must stop, most important first.
    from then on the address counts as checked until it goes silent.
    Every answer to an unchecked address is no larger than its request.
    Costs the C64 one round trip when it joins; protocol version 4.
+   Built: 6.13.
 2. Floods. Per address: datagrams a second (a player sends about 27:
    INPUT at 25/s plus RESULT and HELLO), one player slot (another HELLO
    from the same address and port replaces it; from other ports of the

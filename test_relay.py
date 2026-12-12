@@ -25,7 +25,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import protocol as P
 from relay import Relay, serve
-from fakeplayer import FakePlayer, SUM_EVERY, ask, register
+from fakeplayer import FakePlayer, SUM_EVERY, ask, register, request
 from stats import load_games
 
 VERBOSE = "-v" in sys.argv
@@ -447,10 +447,18 @@ async def t_request():
     registered. Every answer is smaller than the request."""
     async def before(relay, specs):
         port = relay.port
-        async def req(*a, **kw):
+        sizes = {P.STATUS: len(P.status("XXXX", 0)), P.REFUSED: 2,
+                 P.CHALLENGE: len(P.challenge(bytes(P.COOKIE_LEN))), None: 0}
+
+        async def req(*a, **kw):                    # (the CHALLENGE too, when one comes)
+            want = (P.STATUS, P.REFUSED, P.CHALLENGE)
             msg = P.request(*a, **kw)
-            t, f = await ask("127.0.0.1", port, msg, (P.STATUS, P.REFUSED))
-            relay.sizes.append((len(msg), len(P.status("XXXX", 0)) if t == P.STATUS else 2))
+            t, f = await ask("127.0.0.1", port, msg, want)
+            relay.sizes.append((len(msg), sizes[t]))
+            if t == P.CHALLENGE:
+                msg = P.with_cookie(msg, f["cookie"])
+                t, f = await ask("127.0.0.1", port, msg, want)
+                relay.sizes.append((len(msg), sizes[t]))
             return t, f
         relay.sizes = []
         relay.tries = {
@@ -494,7 +502,7 @@ async def t_pending_play():
     and nothing is recorded; an unknown code is still REFUSED 6."""
     async def before(relay, specs):
         port = relay.port
-        relay.tries = [await ask("127.0.0.1", port, P.request("PEND", "Pending", (2, 3), 25, 1), (P.STATUS,))]
+        relay.tries = [await request("127.0.0.1", port, "PEND", "Pending", (2, 3), 25, 1)]
         for s, name in zip(specs, ("A", "B")):
             s["token"] = await register("127.0.0.1", port, name)
         relay.tries += [
@@ -541,11 +549,17 @@ async def t_request_limits():
         async def req(sk, code):                    # (one datagram, from a socket that stays open)
             def once():
                 sk.settimeout(0.8)
-                sk.sendto(P.request(code, "Test", (2, 2), 25, 2), ("127.0.0.1", relay.port))
-                try:
-                    return status(P.parse(sk.recv(64)))
-                except socket.timeout:
-                    return None
+                cookie = b""
+                for _ in range(2):                  # (the second time with the CHALLENGE's cookie)
+                    sk.sendto(P.request(code, "Test", (2, 2), 25, 2, cookie=cookie), ("127.0.0.1", relay.port))
+                    try:
+                        t, f = P.parse(sk.recv(64))
+                    except socket.timeout:
+                        return None
+                    if t != P.CHALLENGE:
+                        return status((t, f))
+                    cookie = f["cookie"]
+                return "challenged twice"
             return await asyncio.to_thread(once)
         try:
             r = [await req(a, "LIM1"), await req(a, "LIM2"), await req(b, "LIM2")]
@@ -575,6 +589,130 @@ async def t_request_limits():
     return out
 
 
+async def t_challenge():
+    """The address check: a REQUEST for a new code without a cookie gets a
+    CHALLENGE (smaller than the request) and stores nothing; with a cookie
+    made for another address (a forged sender), or one two minutes old,
+    another CHALLENGE and nothing stored; with the CHALLENGE's cookie it is
+    pending. A REQUEST for a code the registry has needs no cookie."""
+    async def before(relay, specs):
+        port = relay.port
+        def req(cookie=b"", code="CHAL"):
+            return ask("127.0.0.1", port, P.request(code, "Chal", (2, 4), 25, 2, cookie=cookie),
+                       (P.STATUS, P.CHALLENGE))
+        minute = int(time.time() // 60)
+        r = {"bare": await req()}
+        r["rows_after_bare"] = relay.registry.get("CHAL")
+        r["forged"] = await req(relay.cookie("203.0.113.9"))
+        r["old"] = await req(relay.cookie("127.0.0.1", minute - 2))
+        r["rows_after_bad"] = relay.registry.get("CHAL")
+        r["good"] = await req((r["bare"][1] or {}).get("cookie", b""))
+        r["known"] = await req()
+        r["own"] = await req(code="ARNA")
+        relay.tries = r
+    relay, ps = await session([], before=before)
+    r, out = relay.tries, []
+    for k in ("bare", "forged", "old"):
+        if r[k][0] != P.CHALLENGE:
+            out.append(f"{k}: {r[k]}, expected CHALLENGE")
+    if len(P.challenge(bytes(8))) >= len(P.request("CHAL", "Chal", (2, 4), 25, 2)):
+        out.append("CHALLENGE is not smaller than REQUEST")
+    if r["rows_after_bare"] or r["rows_after_bad"]:
+        out.append("a REQUEST without a valid cookie stored the code")
+    for k in ("good", "known"):
+        if status(r[k]) != P.STATUS_PENDING:
+            out.append(f"{k}: {r[k]}, expected pending")
+    if status(r["own"]) != P.STATUS_REGISTERED:
+        out.append(f"ARNA: {r['own']}")
+    return out
+
+
+async def t_address_check():
+    """Version 4's address check on HELLO, REGISTER, RENAME and QUERY: with
+    no cookie, another address's or an old one, only a CHALLENGE (no larger
+    than the request) and nothing done (no lobby, no name); with the
+    CHALLENGE's cookie each is served. A player in a lobby keeps saying
+    HELLO (its keep-alive) with no new CHALLENGE."""
+    async def before(relay, specs):
+        port, minute = relay.port, int(time.time() // 60)
+        def raw(msg, want):
+            return ask("127.0.0.1", port, msg, tuple(want) + (P.CHALLENGE,))
+        tok = await register("127.0.0.1", port, "OLD")
+        msgs = {"hello": (P.hello("NEWBIE"), (P.WELCOME, P.REFUSED)),
+                "register": (P.register("FRESH"), (P.KEY,)),
+                "rename": (P.rename("RENAMED", "OLD", tok), (P.KEY,)),
+                "query": (P.query(0), (P.PAGE, P.REFUSED))}
+        def state():                                # (what a served request changes)
+            return (sum(len(lb.players) for lb in relay.lobbies),
+                    [n for n in ("OLD", "FRESH", "RENAMED") if relay.stats.check(n, bytes(8)) != "guest"])
+        r = {}
+        for k, (msg, want) in msgs.items():
+            was = state()
+            bare = await raw(msg, want)
+            r[k] = {"bare": bare, "size": len(msg),
+                    "forged": await raw(P.with_cookie(msg, relay.cookie("203.0.113.9")), want),
+                    "old": await raw(P.with_cookie(msg, relay.cookie("127.0.0.1", minute - 2)), want)}
+            r[k]["changed"] = state() != was
+            r[k]["good"] = await raw(P.with_cookie(msg, (bare[1] or {}).get("cookie", bytes(8))), want)
+        relay.tries = r
+        relay.before_play = relay.challenges
+    relay, ps = await session([{"lobby_timeout": 1.5}], before=before)
+    out, r = [], relay.tries
+    served = {"hello": P.WELCOME, "register": P.KEY, "rename": P.KEY, "query": P.PAGE}
+    for k, want in served.items():
+        x = r[k]
+        for case in ("bare", "forged", "old"):
+            if x[case][0] != P.CHALLENGE:
+                out.append(f"{k} {case}: {x[case]}, expected CHALLENGE")
+        if len(P.challenge(bytes(8))) > x["size"]:
+            out.append(f"CHALLENGE is larger than {k}")
+        if x["changed"]:
+            out.append(f"{k} without a valid cookie changed the lobbies or the names")
+        if x["good"][0] != want:
+            out.append(f"{k} with the cookie: {x['good']}, expected {want}")
+    if r["rename"]["good"][0] == P.KEY and relay.stats.check("RENAMED", bytes(8)) == "guest":
+        out.append("the RENAME with its cookie did not rename")
+    if ps[0].challenges != 1:
+        out.append(f"the lobby player was challenged {ps[0].challenges} times, expected once (on joining)")
+    return out
+
+
+async def t_v3():
+    """Shipped games (version 3, no cookie) still play, register and query
+    while the relay serves version 3; with --v4-only each gets REFUSED 2."""
+    async def before(relay, specs):
+        port = relay.port
+        for s, name in zip(specs, ("V3A", "V3B")):
+            s["token"] = await register("127.0.0.1", port, name, version=3)
+        relay.tries = [await ask("127.0.0.1", port, P.query(0, "V3A", version=3), (P.PAGE, P.REFUSED, P.CHALLENGE))]
+
+    async def after(relay):
+        for g in relay.games:
+            await g.done.wait()
+    relay, ps = await session([{"name": "V3A", "version": 3, "result_at": 150},
+                               {"name": "V3B", "version": 3, "result_at": 150}],
+                              countdown=0.4, before=before, after=after)
+    out = one_game(relay)
+    if not out:
+        g = relay.games[0]
+        if g.end_reason != P.END_ROUND or sorted(r[1] for r in relay.stats.board(P.ARENA)) != ["V3A", "V3B"]:
+            out.append(f"version 3 game: ended {g.end_reason}, board {relay.stats.board(P.ARENA)}")
+    if relay.tries[0][0] != P.PAGE or relay.challenges:
+        out.append(f"version 3 QUERY: {relay.tries[0]}, challenges {relay.challenges}")
+
+    async def before4(relay, specs):
+        port = relay.port
+        want = (P.WELCOME, P.REFUSED, P.KEY, P.PAGE, P.CHALLENGE)
+        relay.tries = [await ask("127.0.0.1", port, m, want) for m in
+                       (P.hello("OLDIE", version=3), P.register("OLDIE", version=3),
+                        P.query(0, version=3), P.rename("A", "B", bytes(8), version=3))]
+    relay, ps = await session([], before=before4, v4_only=True)
+    for (t, f), what in zip(relay.tries, ("HELLO", "REGISTER", "QUERY", "RENAME")):
+        if t != P.REFUSED or f["reason"] != P.REFUSE_VERSION:
+            out.append(f"--v4-only, version 3 {what}: {t} {f}")
+    return out
+
+
 async def t_lobby_change():
     """Lobbies of games whose status changes while they wait: PEND is
     denied, and its lobby closes with REFUSED 6 and never plays; LATE is
@@ -583,7 +721,7 @@ async def t_lobby_change():
     async def before(relay, specs):
         port = relay.port
         for code in ("PEND", "LATE"):                # (2-4 players: two count down, not start at once)
-            await ask("127.0.0.1", port, P.request(code, code.title(), (2, 4), 25, 2), (P.STATUS,))
+            await request("127.0.0.1", port, code, code.title(), (2, 4), 25, 2)
         for s, name in zip(specs, ("A", "B", "C", "D")):
             s["token"] = await register("127.0.0.1", port, name)
 
@@ -642,8 +780,7 @@ async def t_registry_broken():
             relay.catalog_during = sorted(relay.catalog)
             await asyncio.sleep(0.8)
             relay.registry.broken = False
-            relay.after_req = await ask("127.0.0.1", relay.port, P.request("NEWG", "New", (2, 2), 25, 2),
-                                        (P.STATUS,))
+            relay.after_req = await request("127.0.0.1", relay.port, "NEWG", "New", (2, 2), 25, 2)
         relay.breaker = asyncio.create_task(breaking())
 
     async def after(relay):
@@ -681,7 +818,7 @@ async def t_approve():
         async def before(relay, specs):
             port = relay.port
             for code in ("GOOD", "EVIL", "GONE"):
-                await ask("127.0.0.1", port, P.request(code, code.title(), (2, 4), 25, 2), (P.STATUS,))
+                await request("127.0.0.1", port, code, code.title(), (2, 4), 25, 2)
             for s, name in zip(specs, ("A", "B")):
                 s["token"] = await register("127.0.0.1", port, name)
             relay.cli = {
@@ -700,7 +837,7 @@ async def t_approve():
             relay.tries = [
                 await ask("127.0.0.1", port, P.request("GOOD", "Good", (2, 4), 25, 2), (P.STATUS,)),
                 await ask("127.0.0.1", port, P.hello("X", game="EVIL", group="AB12"), (P.REFUSED, P.WELCOME)),
-                await ask("127.0.0.1", port, P.request("GONE", "Gone", (2, 4), 25, 2), (P.STATUS,)),
+                await request("127.0.0.1", port, "GONE", "Gone", (2, 4), 25, 2),
                 sorted(relay.catalog)]
 
         async def after(relay):
@@ -754,7 +891,7 @@ TESTS = [t_two_clean, t_two_lossy, t_four_lossy, t_desync_found, t_leave,
          t_countdown, t_groups, t_lobby_leave, t_result_ends, t_rejoin, t_late_joiner,
          t_stats, t_draw, t_taken, t_two_games, t_unknown_game,
          t_rename, t_lobby_rejoin, t_request, t_pending_play, t_approve, t_request_limits,
-         t_lobby_change, t_registry_broken]
+         t_lobby_change, t_registry_broken, t_challenge, t_address_check, t_v3]
 
 
 def main():

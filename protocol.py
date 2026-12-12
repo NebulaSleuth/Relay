@@ -10,6 +10,21 @@ the like. Names are one identity across games; statistics are per game.
 UDP, one message per datagram, numbers little-endian. The first byte is the
 message type, an ASCII letter. notes/arena.md section 1.6 describes it.
 
+Version 4 (2026-12-12): the address check (docs/relay.md 6.13). HELLO,
+REGISTER (and RENAME), QUERY and REQUEST end with a COOKIE (8; $00s for
+none). The relay serves one of these from an address only with a valid
+cookie (or, for HELLO, from a player already in a lobby or game); to
+anyone else it answers CHALLENGE "C" COOKIE (9 bytes, no larger than any
+request), and the client sends the same message again with that cookie
+in place. A cookie is good for one to two minutes from one IP address;
+a client keeps the latest it got and sends it in each request, and takes
+a new one whenever a CHALLENGE comes. A forged sender never sees the
+cookie, so the relay cannot be used to send larger answers to a victim,
+or to register names, join lobbies or store games in another's name.
+Version 3 messages (no cookie) are still served while the shipped games
+move to 4, unless the relay runs with --v4-only; REQUEST is version 4
+only. Nothing else changed: WELCOME answers with the HELLO's version.
+
 Version 3 (M5: any game, names with tokens, statistics). A GAME is 4 bytes
 A-Z 0-9 ("ARNA" the arena); a NAME 8 bytes, A-Z 0-9 "-", padded with $00;
 a GROUP 4 bytes, A-Z 0-9, all $00 for quick match (a public lobby); NAMES
@@ -17,7 +32,8 @@ is four NAMEs in slot order ($00s for an empty slot).
 
 Client to relay:
   H  HELLO    version, GAME, NAME, GROUP, token (8; $00s: a guest, whose
-              matches are not recorded; a registered name needs its token)
+              matches are not recorded; a registered name needs its token),
+              COOKIE (8, version 4)
               (sent every half second until START, also as the lobby's
               keep-alive; after a match it asks for a new lobby)
   I  INPUT    next (2): the first step not yet held in order; input (1);
@@ -27,19 +43,23 @@ Client to relay:
               kills and deaths; games.json names them). Sent with every
               INPUT from the round's end until END
   B  BYE      leaves the lobby or the game
-  N  REGISTER NAME: asks for the name (M5); answered with KEY.
-              Or RENAME: new NAME, old NAME, the old name's token (24 bytes):
+  N  REGISTER NAME, COOKIE (version 4; no version byte, the length says it:
+              8 or 24 bytes version 3, 16 or 32 version 4): asks for the
+              name (M5); answered with KEY.
+              Or RENAME: new NAME, old NAME, the old name's token, COOKIE:
               the old name's profile and results take the new name if it is
               free (KEY 0, the same token; KEY 1 taken, 2 bad name). A repeat
               (the new name's token already) is KEY 0 again; an old name that
               is not the asker's is a plain REGISTER of the new one
-  Q  QUERY    GAME, page (0-based), NAME (the asker's own line; $00s for none):
-              a page of the leaderboard, answered with PAGE
+  Q  QUERY    GAME, page (0-based), NAME (the asker's own line; $00s for none),
+              COOKIE (version 4; 13 bytes version 3, 21 version 4): a page
+              of the leaderboard, answered with PAGE
   G  REQUEST  version, GAME, title (16, ASCII, padded with $00), fewest and
-              most players (1 each), step rate (Hz), input delay (steps):
-              asks for GAME to be registered (a third-party game; the
-              operator approves it). Answered with STATUS (REFUSED 2 for
-              another version)
+              most players (1 each), step rate (Hz), input delay (steps),
+              COOKIE: asks for GAME to be registered (a third-party game;
+              the operator approves it). Version 4 only. Answered with
+              STATUS (REFUSED 2 for another version), or, for a new code
+              without a valid cookie, CHALLENGE
 
 Relay to client:
   W  WELCOME  version, slot (0-3), max players
@@ -49,6 +69,9 @@ Relay to client:
               play only with a GROUP code; QUERY: it has no leaderboard)
   A  STATUS   GAME, status (1): 0 registered, 1 pending (awaits approval),
               2 denied, 3 bad request, 4 too many pending requests
+  C  CHALLENGE COOKIE (8): the address check. Send the same message again
+              with this cookie in its COOKIE field (and keep it for later
+              requests)
   K  KEY      status (0 yours: keep the token, 1 taken, 2 bad name), token (8)
   P  PAGE     page, ranked players (2), rows (1), then rows x ROW, then the
               asker's own ROW (rank 0: not ranked). ROW: rank (2), NAME,
@@ -68,8 +91,10 @@ the leave at that step, so every machine sees it at the same step.
 """
 import struct
 
-VERSION = 3
-GAME_LEN, NAME_LEN, GROUP_LEN, TOKEN_LEN = 4, 8, 4, 8
+VERSION = 4
+OLD_VERSION = 3                 # served while the shipped games move to 4 (relay --v4-only: not)
+VERSIONS = (OLD_VERSION, VERSION)
+GAME_LEN, NAME_LEN, GROUP_LEN, TOKEN_LEN, COOKIE_LEN = 4, 8, 4, 8, 8
 ARENA = "ARNA"
 NAME_CHARS = set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
 MAX_PLAYERS = 4
@@ -78,8 +103,10 @@ NO_SUM = 0xFFFF
 MAX_STEPS_PER_PACKET = 16
 
 HELLO, INPUT, RESULT, BYE, REGISTER, QUERY, REQUEST = b"H", b"I", b"F", b"B", b"N", b"Q", b"G"
-KEY, PAGE, STATUS = b"K", b"P", b"A"
+KEY, PAGE, STATUS, CHALLENGE = b"K", b"P", b"A", b"C"
 TITLE_LEN = 16
+HELLO3_LEN = 1 + GAME_LEN + NAME_LEN + GROUP_LEN + TOKEN_LEN    # (lengths after the type)
+REQUEST_LEN = 1 + GAME_LEN + TITLE_LEN + 4 + COOKIE_LEN
 STATUS_REGISTERED, STATUS_PENDING, STATUS_DENIED, STATUS_BAD, STATUS_FULL = 0, 1, 2, 3, 4
 KEY_OK, KEY_TAKEN, KEY_BAD = 0, 1, 2
 ROW_LEN = 2 + NAME_LEN + 8
@@ -133,30 +160,45 @@ def clean_game(raw):
     return s.decode()
 
 
-def hello(name, group="", token=b"", game=ARENA):
-    return (HELLO + bytes([VERSION]) + pad(game, GAME_LEN) + pad(name, NAME_LEN) + pad(group, GROUP_LEN)
-            + pad(token, TOKEN_LEN))
+def cookie_field(version, cookie):
+    """The COOKIE at the end of a version 4 request (none in version 3)."""
+    return pad(bytes(cookie or b""), COOKIE_LEN) if version >= 4 else b""
 
 
-def register(name):
-    return REGISTER + pad(name, NAME_LEN)
+def hello(name, group="", token=b"", game=ARENA, version=VERSION, cookie=b""):
+    return (HELLO + bytes([version]) + pad(game, GAME_LEN) + pad(name, NAME_LEN) + pad(group, GROUP_LEN)
+            + pad(token, TOKEN_LEN) + cookie_field(version, cookie))
 
 
-def rename(new, old, token):
-    return REGISTER + pad(new, NAME_LEN) + pad(old, NAME_LEN) + pad(token, TOKEN_LEN)
+def register(name, version=VERSION, cookie=b""):
+    return REGISTER + pad(name, NAME_LEN) + cookie_field(version, cookie)
+
+
+def rename(new, old, token, version=VERSION, cookie=b""):
+    return (REGISTER + pad(new, NAME_LEN) + pad(old, NAME_LEN) + pad(token, TOKEN_LEN)
+            + cookie_field(version, cookie))
 
 
 def key(status, token=b""):
     return KEY + bytes([status]) + pad(token, TOKEN_LEN)
 
 
-def query(page, name="", game=ARENA):
-    return QUERY + pad(game, GAME_LEN) + bytes([page]) + pad(name or b"", NAME_LEN)
+def query(page, name="", game=ARENA, version=VERSION, cookie=b""):
+    return QUERY + pad(game, GAME_LEN) + bytes([page]) + pad(name or b"", NAME_LEN) + cookie_field(version, cookie)
 
 
-def request(game, title, players, rate, delay, version=VERSION):
+def request(game, title, players, rate, delay, version=VERSION, cookie=b""):
     return (REQUEST + bytes([version]) + pad(game, GAME_LEN) + pad(title, TITLE_LEN)
-            + bytes([players[0], players[1], rate, delay]))
+            + bytes([players[0], players[1], rate, delay]) + pad(bytes(cookie or b""), COOKIE_LEN))
+
+
+def challenge(cookie):
+    return CHALLENGE + bytes(cookie)
+
+
+def with_cookie(msg, cookie):
+    """A version 4 request (its COOKIE last) with another cookie."""
+    return msg[:-COOKIE_LEN] + bytes(cookie)
 
 
 def status(game, st):
@@ -191,8 +233,8 @@ def input_msg(nxt, value, sum_step=NO_SUM, total=0):
     return INPUT + struct.pack("<HBHH", nxt & 0xFFFF, value, sum_step & 0xFFFF, total & 0xFFFF)
 
 
-def welcome(slot, max_players):
-    return WELCOME + bytes([VERSION, slot, max_players])
+def welcome(slot, max_players, version=VERSION):
+    return WELCOME + bytes([version, slot, max_players])
 
 
 def refused(reason):
@@ -229,35 +271,44 @@ def parse(data):
         return None, None
     t, b = data[:1], data[1:]
     try:
-        if t == HELLO and len(b) >= 1 and b[0] != VERSION:
+        if t == HELLO and len(b) >= 1 and b[0] not in VERSIONS:
             return t, {"version": b[0]}                 # (answered with REFUSED)
-        if t == HELLO and len(b) == 1 + GAME_LEN + NAME_LEN + GROUP_LEN + TOKEN_LEN:
+        if t == HELLO and len(b) == HELLO3_LEN + (COOKIE_LEN if b[0] >= 4 else 0):
             n0 = 1 + GAME_LEN
-            return t, {"version": b[0], "game": b[1:n0],
+            return t, {"version": b[0], "v": b[0], "game": b[1:n0],
                        "name": b[n0:n0 + NAME_LEN].rstrip(b"\x00").decode("ascii", "replace"),
-                       "group": b[n0 + NAME_LEN:n0 + NAME_LEN + GROUP_LEN], "token": b[n0 + NAME_LEN + GROUP_LEN:]}
+                       "group": b[n0 + NAME_LEN:n0 + NAME_LEN + GROUP_LEN],
+                       "token": b[n0 + NAME_LEN + GROUP_LEN:HELLO3_LEN], "cookie": cookie_of(b[HELLO3_LEN:])}
         if t == RESULT and len(b) == 11:
             v = struct.unpack("<HB4B4B", b)
             return t, {"step": v[0], "winner": v[1], "score": v[2:6], "other": v[6:10]}
         if t == INPUT and len(b) == 7:
             nxt, value, ss, total = struct.unpack("<HBHH", b)
             return t, {"next": nxt, "input": value, "sum_step": ss, "sum": total}
-        if t == REGISTER and len(b) == NAME_LEN:
-            return t, {"name": b.rstrip(b"\x00").decode("ascii", "replace")}
-        if t == REGISTER and len(b) == 2 * NAME_LEN + TOKEN_LEN:     # (RENAME)
-            return t, {"name": b[:NAME_LEN].rstrip(b"\x00").decode("ascii", "replace"),
+        if t == REGISTER and len(b) in (NAME_LEN, NAME_LEN + COOKIE_LEN):
+            v = 4 if len(b) > NAME_LEN else 3
+            return t, {"v": v, "name": b[:NAME_LEN].rstrip(b"\x00").decode("ascii", "replace"),
+                       "cookie": cookie_of(b[NAME_LEN:])}
+        if t == REGISTER and len(b) in (2 * NAME_LEN + TOKEN_LEN, 2 * NAME_LEN + TOKEN_LEN + COOKIE_LEN):  # (RENAME)
+            n = 2 * NAME_LEN + TOKEN_LEN
+            return t, {"v": 4 if len(b) > n else 3, "name": b[:NAME_LEN].rstrip(b"\x00").decode("ascii", "replace"),
                        "old": b[NAME_LEN:2 * NAME_LEN].rstrip(b"\x00").decode("ascii", "replace"),
-                       "token": b[2 * NAME_LEN:]}
-        if t == QUERY and len(b) == GAME_LEN + 1 + NAME_LEN:
-            return t, {"game": b[:GAME_LEN], "page": b[GAME_LEN],
-                       "name": b[GAME_LEN + 1:].rstrip(b"\x00").decode("ascii", "replace")}
+                       "token": b[2 * NAME_LEN:n], "cookie": cookie_of(b[n:])}
+        if t == QUERY and len(b) in (GAME_LEN + 1 + NAME_LEN, GAME_LEN + 1 + NAME_LEN + COOKIE_LEN):
+            n = GAME_LEN + 1 + NAME_LEN
+            return t, {"v": 4 if len(b) > n else 3, "game": b[:GAME_LEN], "page": b[GAME_LEN],
+                       "name": b[GAME_LEN + 1:n].rstrip(b"\x00").decode("ascii", "replace"),
+                       "cookie": cookie_of(b[n:])}
         if t == REQUEST and len(b) >= 1 and b[0] != VERSION:
             return t, {"version": b[0]}                 # (answered with REFUSED, any length)
-        if t == REQUEST and len(b) == 1 + GAME_LEN + TITLE_LEN + 4:
+        if t == REQUEST and len(b) == REQUEST_LEN:
             n0 = 1 + GAME_LEN + TITLE_LEN
-            return t, {"version": b[0], "game": b[1:1 + GAME_LEN],
+            return t, {"version": b[0], "v": b[0], "game": b[1:1 + GAME_LEN],
                        "title": b[1 + GAME_LEN:n0].rstrip(b"\x00").decode("ascii", "replace"),
-                       "players": [b[n0], b[n0 + 1]], "rate": b[n0 + 2], "delay": b[n0 + 3]}
+                       "players": [b[n0], b[n0 + 1]], "rate": b[n0 + 2], "delay": b[n0 + 3],
+                       "cookie": cookie_of(b[n0 + 4:])}
+        if t == CHALLENGE and len(b) == COOKIE_LEN:
+            return t, {"cookie": b}
         if t == STATUS and len(b) == GAME_LEN + 1:
             return t, {"game": b[:GAME_LEN].decode("ascii", "replace"), "status": b[GAME_LEN]}
         if t == KEY and len(b) == 1 + TOKEN_LEN:
@@ -294,6 +345,11 @@ def parse(data):
     except (struct.error, UnicodeDecodeError):
         pass
     return None, None
+
+
+def cookie_of(b):
+    """A COOKIE field: None when absent or all $00."""
+    return bytes(b) if b and any(b) else None
 
 
 def unwrap(near, low16):

@@ -36,9 +36,12 @@ has the protocol.
 import argparse
 import asyncio
 import collections
+import hashlib
+import hmac
 import itertools
 import json
 import random
+import secrets
 import socket
 import sqlite3
 import sys
@@ -47,7 +50,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import protocol as P
-from registry import Registry
+from registry import DEFAULTS, Registry, check_settings
 from stats import Stats, load_games
 
 END_REPEATS, END_EVERY = 10, 0.2        # the END, sent 10 times 0.2 s apart
@@ -365,7 +368,7 @@ class Relay(asyncio.DatagramProtocol):
 
     def __init__(self, games=None, db=":memory:", registry=":memory:", refresh=2.0, countdown=None, rate=None,
                  delay=None, steps=0, drop=3.0, seed=None, log_dir=None, quiet=False, max_pending=None,
-                 max_per_source=None, request_every=REQUEST_EVERY):
+                 max_per_source=None, request_every=REQUEST_EVERY, v4_only=False):
         self.own = dict(games if games is not None else load_games())  # games.json: the operator's games
         self.catalog = dict(self.own)  # game code -> settings: games.json's and the approved
         self.pending = {}              # game code -> settings: requested, not yet approved
@@ -376,6 +379,9 @@ class Relay(asyncio.DatagramProtocol):
         self.limits = {k: v for k, v in (("max_pending", max_pending), ("max_per_source", max_per_source))
                        if v is not None}
         self.request_every = request_every
+        self.secret = secrets.token_bytes(16)   # the cookies' key (new each start)
+        self.versions = (P.VERSION,) if v4_only else P.VERSIONS
+        self.challenges = 0            # CHALLENGEs sent (tests)
         self.overrides = {k: v for k, v in (("countdown", countdown), ("rate", rate), ("delay", delay))
                           if v is not None}
         self.stats = Stats(db, self.catalog)
@@ -488,7 +494,7 @@ class Relay(asyncio.DatagramProtocol):
             at.remove(addr, "bye")
 
     def on_hello(self, addr, f, at, p):
-        if f["version"] != P.VERSION:
+        if f["version"] not in self.versions:
             self.transport.sendto(P.refused(P.REFUSE_VERSION), addr)
             return
         if isinstance(at, Game):
@@ -496,7 +502,9 @@ class Relay(asyncio.DatagramProtocol):
                 at.on_hello(p)                      # a repeated HELLO in its game
             return                                  # (a new lobby once the game is over)
         if isinstance(at, Lobby):
-            self.transport.sendto(P.welcome(p.slot, P.MAX_PLAYERS), addr)
+            self.transport.sendto(P.welcome(p.slot, P.MAX_PLAYERS, f["version"]), addr)
+            return
+        if not self.address_ok(addr, f):            # (joining: the address check first)
             return
         game = P.clean_game(f["game"])
         if game not in self.catalog and game not in self.pending:
@@ -517,10 +525,12 @@ class Relay(asyncio.DatagramProtocol):
         p = lobby.add(addr, name, who == "ok")
         self.where[addr] = lobby
         self.log("join", game=game, group=group or "public", slot=p.slot, name=name,
-                 guest=who != "ok", addr=f"{addr[0]}:{addr[1]}", players=len(lobby.players))
-        self.transport.sendto(P.welcome(p.slot, P.MAX_PLAYERS), addr)
+                 guest=who != "ok", addr=f"{addr[0]}:{addr[1]}", players=len(lobby.players), v=f["v"])
+        self.transport.sendto(P.welcome(p.slot, P.MAX_PLAYERS, f["version"]), addr)
 
     def on_register(self, addr, f):
+        if not self.address_ok(addr, f):
+            return
         name = P.clean_name(f["name"])
         good = name is not None and name == f["name"].upper()
         if good and "old" in f and self.stats.check(name, f["token"]) == "ok":
@@ -545,6 +555,8 @@ class Relay(asyncio.DatagramProtocol):
         self.transport.sendto(P.key(P.KEY_OK, token) if token else P.key(P.KEY_TAKEN), addr)
 
     def on_query(self, addr, f):
+        if not self.address_ok(addr, f):
+            return
         game = P.clean_game(f["game"])
         if game not in self.catalog:
             self.transport.sendto(P.refused(P.REFUSE_PENDING if game in self.pending else P.REFUSE_GAME), addr)
@@ -554,15 +566,49 @@ class Relay(asyncio.DatagramProtocol):
             return None if r is None else (r[0], r[1], r[3], r[4], r[5], r[2])
         self.transport.sendto(P.page(f["page"], total, [short(r) for r in rows], short(own)), addr)
 
+    def cookie(self, ip, minute=None):
+        """The address check's cookie for an IP address: a keyed hash of the
+        address and the minute, so the relay stores nothing. Only the
+        address's owner sees it, in the CHALLENGE."""
+        minute = int(time.time() // 60) if minute is None else minute
+        return hmac.new(self.secret, f"{ip}|{minute}".encode(), hashlib.sha256).digest()[:P.COOKIE_LEN]
+
+    def address_ok(self, addr, f):
+        """The address check (docs/relay.md 6.13): True when a HELLO,
+        REGISTER or QUERY may be served. A version 4 one needs a valid
+        cookie, else the relay answers CHALLENGE (9 bytes, smaller than any
+        request) and the client repeats it with the cookie. A version 3 one
+        is served unchecked while the relay accepts version 3 (REFUSED 2
+        with --v4-only)."""
+        if f["v"] == P.OLD_VERSION:
+            if P.OLD_VERSION in self.versions:
+                return True
+            self.transport.sendto(P.refused(P.REFUSE_VERSION), addr)
+            return False
+        if self.cookie_ok(addr[0], f["cookie"]):
+            return True
+        self.challenges += 1
+        self.transport.sendto(P.challenge(self.cookie(addr[0])), addr)
+        return False
+
+    def cookie_ok(self, ip, cookie):
+        minute = int(time.time() // 60)
+        return cookie is not None and any(hmac.compare_digest(bytes(cookie), self.cookie(ip, m))
+                                          for m in (minute, minute - 1))
+
     def on_request(self, addr, f):
         """A game asks to be registered: STATUS (6 bytes, smaller than the
-        request) with its code's state; a new code becomes pending. One
-        REQUEST a second from an IP address, whatever its port; the registry
-        takes at most 3 pending requests from one address."""
+        request) with its code's state. A new code is stored (pending) only
+        with a valid cookie: without one the relay answers CHALLENGE (13
+        bytes, also smaller than the 26-byte request) and the asker repeats
+        the REQUEST with it, so a forged sender cannot fill the pending
+        list. One REQUEST a second from an IP address (and one with a
+        cookie), whatever its port; at most 3 pending from one address."""
         now, ip = time.monotonic(), addr[0]
-        if now - self.last_request.get(ip, -self.request_every) < self.request_every:
+        key = (ip, f.get("cookie") is not None)
+        if now - self.last_request.get(key, -self.request_every) < self.request_every:
             return                                  # (the asker repeats it)
-        self.last_request[ip] = now
+        self.last_request[key] = now
         if f["version"] != P.VERSION:
             self.transport.sendto(P.refused(P.REFUSE_VERSION), addr)
             return
@@ -575,6 +621,11 @@ class Relay(asyncio.DatagramProtocol):
         else:
             settings = {"title": f["title"], "players": f["players"], "rate": f["rate"], "delay": f["delay"]}
             try:
+                if (self.registry.get(game) is None and not check_settings({**DEFAULTS, **settings})
+                        and not self.cookie_ok(ip, f["cookie"])):
+                    self.challenges += 1
+                    self.transport.sendto(P.challenge(self.cookie(ip)), addr)
+                    return                          # (a new code: the address check first)
                 st, settings = self.registry.request(game, settings, f"udp {ip}", **self.limits)
             except (sqlite3.Error, ValueError) as e:
                 self.registry_errors += 1
@@ -686,6 +737,8 @@ def main():
     ap.add_argument("--registry", default=str(Path(__file__).resolve().parent / "registry.db"),
                     help="the third-party games: requested, approved, denied (registry.py)")
     ap.add_argument("--refresh", type=float, default=2.0, help="seconds between reads of the registry")
+    ap.add_argument("--v4-only", action="store_true",
+                    help="refuse protocol version 3 (no address check): once the games send version 4")
     ap.add_argument("--countdown", type=float, help="every game's countdown, seconds (default: games.json's)")
     ap.add_argument("--rate", type=int, help="every game's steps a second (default: games.json's)")
     ap.add_argument("--delay", type=int, help="every game's input delay, steps (default: games.json's)")
@@ -696,9 +749,10 @@ def main():
     a = ap.parse_args()
     games = load_games(a.games)
     print(f"relay on UDP {a.host}:{a.port}: games {', '.join(games)}, statistics in {a.db}, "
-          f"registry in {a.registry}")
+          f"registry in {a.registry}, protocol {'4' if a.v4_only else '3 and 4'}")
     relay = Relay(games=games, db=a.db, registry=a.registry, refresh=a.refresh, countdown=a.countdown,
-                  rate=a.rate, delay=a.delay, steps=a.steps, drop=a.drop, seed=a.seed, log_dir=a.log)
+                  rate=a.rate, delay=a.delay, steps=a.steps, drop=a.drop, seed=a.seed, log_dir=a.log,
+                  v4_only=a.v4_only)
     try:
         asyncio.run(serve(a.host, a.port, relay=relay))
     finally:

@@ -44,14 +44,24 @@ written, and the deploy notes are in the repo.
   datagram and local approval; pending games may test in private groups,
   unrecorded; no protocol version bump (stays 3); registration first, the
   hardening (6.11) next, before the hosted relay is announced.
-- **Part 1, registration: built, tested and reviewed (`/dev:mirrored-review`;
-  its findings fixed), not yet committed.**
+- **Part 1, registration: built, tested, reviewed (`/dev:mirrored-review`;
+  its findings fixed) and committed.**
   `registry.py` (the store, `registry.db`, and the operator's command
   line), REQUEST/STATUS and REFUSED 7 in `protocol.py` and `relay.py`,
-  tests request, pending_play, approve, request_limits, lobby_change and
-  registry_broken. The design is
+  tests request, pending_play, approve, request_limits, lobby_change,
+  registry_broken and challenge. A new code is stored only after an
+  address check (CHALLENGE "C" and a cookie), so forged senders cannot
+  fill the pending list; HELLO and QUERY get that check with the
+  hardening (6.11, version 4, client changes). The design is
   [docs/relay.md](docs/relay.md) section 6.12.
+- **Protocol version 4 (the address check, docs/relay.md 6.13): built
+  and tested, not yet committed.** HELLO, REGISTER, QUERY and REQUEST
+  carry a cookie, and a new sender gets a CHALLENGE first. The relay
+  still serves version 3 until `--v4-only`. `relaynotes.md` in the Arena,
+  X-Racer and VEXAR repos tells each game what to change; turn on
+  `--v4-only` once Arena and X-Racer ship version 4.
 - **Part 2, the public guide, and part 3, the deploy notes: not started.**
+  The guide documents version 4 only.
   The guide must document REQUEST, STATUS and REFUSED 7 as in 6.12. A
   small PC script that sends a REQUEST would help developers there.
 - **Already true before this work:** the relay refuses any GAME code it

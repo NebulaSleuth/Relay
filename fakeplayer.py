@@ -83,8 +83,10 @@ def winner(score):
 class FakePlayer(asyncio.DatagramProtocol):
     def __init__(self, name="BOT", loss=0.0, jitter=0.0, leave_at=None, corrupt_at=None,
                  script_seed=None, quiet=False, sums=True, group="", result_at=None, token=b"",
-                 game=P.ARENA):
+                 game=P.ARENA, version=P.VERSION):
         self.report_sums = sums
+        self.version, self.cookie = version, b""   # (version 4: the latest CHALLENGE's cookie)
+        self.challenges = 0
         self.token, self.game = token, game
         self.group, self.result_at = group, result_at
         self.lobbies = []                     # every LOBBY heard: (state, seconds, names)
@@ -129,7 +131,10 @@ class FakePlayer(asyncio.DatagramProtocol):
     def handle(self, data):
         t, f = P.parse(data)
         self.heard = asyncio.get_running_loop().time()
-        if t == P.WELCOME and self.slot is None:
+        if t == P.CHALLENGE:                  # the address check: the next HELLO carries it
+            self.cookie = f["cookie"]
+            self.challenges += 1
+        elif t == P.WELCOME and self.slot is None:
             self.slot = f["slot"]
             self.say(f"slot {self.slot}")
         elif t == P.REFUSED:
@@ -204,7 +209,7 @@ class FakePlayer(asyncio.DatagramProtocol):
             if loop.time() > give_up:
                 self.say("no game started")
                 return False
-            self.send(P.hello(self.name, self.group, self.token, self.game))
+            self.send(P.hello(self.name, self.group, self.token, self.game, self.version, self.cookie))
             try:
                 await asyncio.wait_for(asyncio.shield(self.started.wait()), 0.25)
             except asyncio.TimeoutError:
@@ -243,28 +248,46 @@ class _Ask(asyncio.DatagramProtocol):
 
 
 async def ask(host, port, msg, want, tries=5, local=None):
-    """One request (REGISTER, QUERY, a lone HELLO) and its answer: (type,
-    fields), or (None, None) when none of the tries got one. local: the
-    (host, port) to send from."""
+    """One request (REGISTER, QUERY, a lone HELLO, REQUEST) and its answer:
+    (type, fields), or (None, None) when none of the tries got one. local:
+    the (host, port) to send from. A version 4 request answered with
+    CHALLENGE is sent again with its cookie (as a C64 does), unless the
+    caller wants the CHALLENGE itself."""
+    t0, f0 = P.parse(msg)
+    auto = P.CHALLENGE not in want and f0 is not None and f0.get("v", 0) >= 4
     loop = asyncio.get_running_loop()
-    tr, pr = await loop.create_datagram_endpoint(lambda: _Ask(want), remote_addr=(host, port),
-                                                 local_addr=local)
+    tr, pr = await loop.create_datagram_endpoint(lambda: _Ask(tuple(want) + ((P.CHALLENGE,) if auto else ())),
+                                                 remote_addr=(host, port), local_addr=local)
     try:
-        for _ in range(tries):
+        n = 0
+        while n < tries:
             tr.sendto(msg)
             try:
-                return await asyncio.wait_for(asyncio.shield(pr.answer), 1.2)
+                t, f = await asyncio.wait_for(asyncio.shield(pr.answer), 1.2)
             except asyncio.TimeoutError:
-                pass
+                n += 1
+                continue
+            if t == P.CHALLENGE and auto:
+                msg = P.with_cookie(msg, f["cookie"])
+                pr.answer = loop.create_future()
+                auto = False                        # (a second CHALLENGE: the caller sees it)
+                pr.want = tuple(want) + (P.CHALLENGE,)
+                continue
+            return t, f
         return None, None
     finally:
         tr.close()
 
 
-async def register(host, port, name):
+async def request(host, port, game, title, players, rate, delay, tries=5):
+    """REQUEST (with the address check): STATUS or REFUSED, or (None, None)."""
+    return await ask(host, port, P.request(game, title, players, rate, delay), (P.STATUS, P.REFUSED), tries)
+
+
+async def register(host, port, name, version=P.VERSION):
     """name's token (bytes), or None when taken."""
-    t, f = await ask(host, port, P.register(name), (P.KEY,))
-    return f["token"] if t and f["status"] == P.KEY_OK else None
+    t, f = await ask(host, port, P.register(name, version), (P.KEY,))
+    return f["token"] if t == P.KEY and f["status"] == P.KEY_OK else None
 
 
 def main():
@@ -280,12 +303,15 @@ def main():
     ap.add_argument("--token", default="", help="the name's token, hex (default: a guest)")
     ap.add_argument("--result-at", type=int, help="the round ends at this step: send RESULT")
     ap.add_argument("--matches", type=int, default=1)
+    ap.add_argument("--version", type=int, default=P.VERSION, choices=P.VERSIONS,
+                    help="the protocol version to speak (3: as the games shipped before the address check)")
     ap.add_argument("--no-sums", action="store_true",
                     help="report no checksums (playing with real C64s: this Sim is not their game)")
     a = ap.parse_args()
     host, port = a.relay.rsplit(":", 1)
     p = FakePlayer(a.name, a.loss, a.jitter, a.leave_at, a.corrupt_at, sums=not a.no_sums,
-                   group=a.group, result_at=a.result_at, token=bytes.fromhex(a.token), game=a.game)
+                   group=a.group, result_at=a.result_at, token=bytes.fromhex(a.token), game=a.game,
+                   version=a.version)
     asyncio.run(p.run(host, int(port), a.matches))
     if p.sim:
         print(f"[{p.name}] applied {p.sim.step} steps, checksum {p.sim.checksum():04X}, "

@@ -61,6 +61,10 @@ Python 3, standard library only (tested with Python 3.13).
 
     python relay.py                  # UDP port 6465, games.json, arena.db, logs/
 
+Protocol version 4 checks each sender's address with a cookie before it
+answers (docs/relay.md 6.13). Version 3, which Arena and X-Racer still
+send, is served unchecked until `--v4-only` is given.
+
 Options: `--host`, `--port`, `--games FILE`, `--db FILE` (default
 `arena.db` beside the relay), `--registry FILE` (default `registry.db`
 beside the relay), `--refresh S` (how often the relay reads the
@@ -93,7 +97,8 @@ A fake player against a running relay:
 They run the relay and fake players over UDP on this machine, with packet
 loss and jitter, and check that every player applied exactly the relay's
 steps, desyncs and leaves are found, lobbies, groups, results, statistics,
-names, renames and game registration work. About 3 minutes; 24 tests.
+names, renames, game registration and the address check work. About 3
+minutes; 27 tests.
 
 ## License
 
