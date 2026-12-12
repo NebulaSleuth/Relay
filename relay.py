@@ -26,8 +26,8 @@ A player silent for --drop seconds has left. --steps ends every game after
 that many steps (tests; 0: when the round is over). A match whose results
 agreed is recorded in the statistics (--db) for its registered players;
 REGISTER gives a new name its token, QUERY a page of a game's leaderboard.
-Each game's log and replay go to --log. notes/arena.md sections 1.6 and 6
-have the protocol.
+Each game's log and replay go to --log. docs/relay.md (from Arena's notes/arena.md, sections 1.6 and 6)
+has the protocol.
 """
 import argparse
 import asyncio
