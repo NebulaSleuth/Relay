@@ -60,7 +60,15 @@ written, and the deploy notes are in the repo.
   still serves version 3 until `--v4-only`. `relaynotes.md` in the Arena,
   X-Racer and VEXAR repos tells each game what to change; turn on
   `--v4-only` once Arena and X-Racer ship version 4.
-- **Part 2, the public guide, and part 3, the deploy notes: not started.**
+- **Part 3, deployment: done on the LAN.** The VM `relay` is running the
+  relay at 192.168.1.200:6465 (a LAN test match passed). Still the user's:
+  the router's UDP 6465 forward and the DNS CNAME, then a test from
+  outside. The VM's `arena.db` started empty.
+  `deploy/README.md`: `deploy/hyperv/new-relay-vm.ps1` (elevated, Ubuntu
+  24.04 cloud image, static 192.168.1.200, ufw) then `deploy/push.ps1`
+  (tests, scp, `install.sh`: systemd unit, daily backups, `relay-registry`
+  and `relay-stats` wrappers). The router forward and DNS are the user's.
+- **Part 2, the public guide: not started.**
   The guide documents version 4 only.
   The guide must document REQUEST, STATUS and REFUSED 7 as in 6.12. A
   small PC script that sends a REQUEST would help developers there.

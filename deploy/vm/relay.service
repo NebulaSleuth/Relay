@@ -1,0 +1,45 @@
+[Unit]
+Description=C64 lobby and lockstep relay (UDP 6465)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=relay
+Group=relay
+# RELAY_ARGS: extra flags, e.g. --v4-only. Kept across updates.
+EnvironmentFile=-/etc/default/relay
+ExecStart=/usr/bin/python3 -B /opt/relay/relay.py \
+    --games /opt/relay/games.json \
+    --db /var/lib/relay/arena.db \
+    --registry /var/lib/relay/registry.db \
+    --log /var/log/relay \
+    $RELAY_ARGS
+Restart=always
+RestartSec=2
+
+StateDirectory=relay
+StateDirectoryMode=0750
+LogsDirectory=relay
+LogsDirectoryMode=0750
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

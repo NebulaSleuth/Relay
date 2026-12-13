@@ -1,0 +1,4 @@
+# Per-game logs and replays older than 30 days are removed by
+# systemd-tmpfiles-clean; backups prune themselves (relay-backup).
+d /var/log/relay     0750 relay relay 30d
+d /var/backups/relay 0750 relay relay -

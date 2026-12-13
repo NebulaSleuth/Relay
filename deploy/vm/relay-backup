@@ -1,0 +1,39 @@
+#!/usr/bin/python3 -B
+"""Copy the relay's databases with SQLite's online backup, keep 14 days."""
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+SRC = Path("/var/lib/relay")
+DST = Path("/var/backups/relay")
+KEEP_DAYS = 14
+
+day = time.strftime("%Y%m%d")
+DST.mkdir(parents=True, exist_ok=True)
+failed = False
+for name in ("arena.db", "registry.db"):
+    src = SRC / name
+    if not src.exists():
+        continue
+    out = DST / f"{src.stem}-{day}.db"
+    tmp = out.with_suffix(".tmp")
+    try:
+        con = sqlite3.connect(src, timeout=30)
+        dst = sqlite3.connect(tmp)
+        with dst:
+            con.backup(dst)
+        dst.close()
+        con.close()
+        tmp.replace(out)
+        print(f"{src} -> {out}")
+    except sqlite3.Error as e:
+        print(f"{src}: {e}", file=sys.stderr)
+        tmp.unlink(missing_ok=True)
+        failed = True
+
+cutoff = time.time() - KEEP_DAYS * 86400
+for old in DST.glob("*.db"):
+    if old.stat().st_mtime < cutoff:
+        old.unlink()
+sys.exit(1 if failed else 0)

@@ -1,0 +1,15 @@
+[Unit]
+Description=Back up the relay's databases
+
+[Service]
+Type=oneshot
+User=relay
+Group=relay
+ExecStart=/usr/local/sbin/relay-backup
+# The copies hold players' tokens.
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/relay /var/backups/relay

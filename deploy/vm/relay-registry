@@ -1,0 +1,5 @@
+#!/bin/sh
+# registry.py against the live store, as the relay user.
+# e.g. relay-registry list pending; relay-registry approve VXAR
+exec sudo -u relay /usr/bin/python3 -B /opt/relay/registry.py \
+    --db /var/lib/relay/registry.db --games /opt/relay/games.json "$@"

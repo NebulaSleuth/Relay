@@ -1,0 +1,7 @@
+# Extra flags for relay.py, read by relay.service. install.sh writes this
+# file only when it is missing, so edits here survive updates.
+# After editing: sudo systemctl restart relay
+#
+# Once Arena and X-Racer ship protocol 4:
+#   RELAY_ARGS="--v4-only"
+RELAY_ARGS=""
