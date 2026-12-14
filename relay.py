@@ -599,8 +599,8 @@ class Relay(asyncio.DatagramProtocol):
     def on_request(self, addr, f):
         """A game asks to be registered: STATUS (6 bytes, smaller than the
         request) with its code's state. A new code is stored (pending) only
-        with a valid cookie: without one the relay answers CHALLENGE (13
-        bytes, also smaller than the 26-byte request) and the asker repeats
+        with a valid cookie: without one the relay answers CHALLENGE (9
+        bytes, also smaller than the 34-byte request) and the asker repeats
         the REQUEST with it, so a forged sender cannot fill the pending
         list. One REQUEST a second from an IP address (and one with a
         cookie), whatever its port; at most 3 pending from one address."""

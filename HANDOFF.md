@@ -68,10 +68,10 @@ written, and the deploy notes are in the repo.
   24.04 cloud image, static 192.168.1.200, ufw) then `deploy/push.ps1`
   (tests, scp, `install.sh`: systemd unit, daily backups, `relay-registry`
   and `relay-stats` wrappers). The router forward and DNS are the user's.
-- **Part 2, the public guide: not started.**
-  The guide documents version 4 only.
-  The guide must document REQUEST, STATUS and REFUSED 7 as in 6.12. A
-  small PC script that sends a REQUEST would help developers there.
+- **Part 2, the public guide: written (2026-12-13), not yet published.**
+  [docs/guide.md](docs/guide.md), version 4 only, every layout checked
+  against `protocol.py`; `tools/request.py` sends a REQUEST from a PC
+  (test request_tool). Publish both together; nothing is posted yet.
 - **Already true before this work:** the relay refuses any GAME code it
   does not know with `REFUSED 6`. Default port: UDP 6465.
 - **Runtime files:** `arena.db` (players, tokens, statistics),

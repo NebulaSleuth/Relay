@@ -87,6 +87,13 @@ NAS, for example) is not set up yet.
 - **Check from outside the LAN:** run `python fakeplayer.py --relay
   arena.nebulasleuth.com:6465 ...` from another network, for example a phone
   hotspot.
+- **Players on this LAN:** the public name only works from inside if the
+  router does NAT loopback (hairpin NAT). Test that by running the same
+  fakeplayer command from this PC. If it fails, either make the name resolve
+  to 192.168.1.200 in local DNS, or put a `VICX.RLY` file holding
+  `192.168.1.200` on each C64's SD card or USB stick. Arena and X-Racer
+  read that file at start-up, and it overrides their built-in
+  `arena.nebulasleuth.com:6465`.
 
 ## Starting over
 

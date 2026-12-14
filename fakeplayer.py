@@ -7,13 +7,17 @@
     python fakeplayer.py [--relay 127.0.0.1:6465] [--name BOT] [--group CODE]
                          [--loss 0.1] [--jitter 0.02] [--leave-at N]
                          [--corrupt-at N] [--result-at N] [--matches N]
+                         [--wait SECONDS] [--stick BYTE]
 
 Joins the relay (a lobby: QUICK MATCH, or --group's), waits for START,
 sends a joystick byte (from its own random script) every step, applies the
 relay's steps strictly in order to a small deterministic stand-in for the
 game (Sim), and reports a state checksum every SUM_EVERY steps. At
 --result-at its round is over: it sends RESULT (the Sim's scores) until
-END. --matches plays that many games, back to a lobby after each.
+END. --matches plays that many games, back to a lobby after each; --wait
+is how long it waits in a lobby for a game (default 30 s, 0: for ever).
+--stick sends that byte every step instead (X-Racer: 0x40, MP_BOT, hands
+the car to the game's own AI on every machine).
 --loss drops that share of packets both ways and --jitter delays
 incoming ones by up to that many seconds, to exercise the relay's resends.
 --leave-at stops answering at that step; --corrupt-at changes its own state
@@ -83,8 +87,9 @@ def winner(score):
 class FakePlayer(asyncio.DatagramProtocol):
     def __init__(self, name="BOT", loss=0.0, jitter=0.0, leave_at=None, corrupt_at=None,
                  script_seed=None, quiet=False, sums=True, group="", result_at=None, token=b"",
-                 game=P.ARENA, version=P.VERSION):
+                 game=P.ARENA, version=P.VERSION, stick=None):
         self.report_sums = sums
+        self.stick = stick                    # a fixed stick byte, else the random script
         self.version, self.cookie = version, b""   # (version 4: the latest CHALLENGE's cookie)
         self.challenges = 0
         self.token, self.game = token, game
@@ -225,7 +230,9 @@ class FakePlayer(asyncio.DatagramProtocol):
             if self.leave_at is not None and self.sim.step >= self.leave_at:
                 self.say(f"leaving at step {self.sim.step}")
                 break
-            if self.script.random() < 0.1:       # a new joystick position now and then
+            if self.stick is not None:
+                self.joystick = self.stick
+            elif self.script.random() < 0.1:     # a new joystick position now and then
                 self.joystick = self.script.randrange(32)
             ss, sv = self.last_sum if self.last_sum and self.report_sums else (P.NO_SUM, 0)
             self.send(P.input_msg(self.sim.step, self.joystick, ss, sv))
@@ -303,6 +310,11 @@ def main():
     ap.add_argument("--token", default="", help="the name's token, hex (default: a guest)")
     ap.add_argument("--result-at", type=int, help="the round ends at this step: send RESULT")
     ap.add_argument("--matches", type=int, default=1)
+    ap.add_argument("--stick", type=lambda v: int(v, 0),
+                    help="send this stick byte every step instead of random ones "
+                         "(X-Racer: 0x40, its own AI drives the car)")
+    ap.add_argument("--wait", type=float, default=30.0,
+                    help="seconds in a lobby before giving up (0: for ever)")
     ap.add_argument("--version", type=int, default=P.VERSION, choices=P.VERSIONS,
                     help="the protocol version to speak (3: as the games shipped before the address check)")
     ap.add_argument("--no-sums", action="store_true",
@@ -311,8 +323,8 @@ def main():
     host, port = a.relay.rsplit(":", 1)
     p = FakePlayer(a.name, a.loss, a.jitter, a.leave_at, a.corrupt_at, sums=not a.no_sums,
                    group=a.group, result_at=a.result_at, token=bytes.fromhex(a.token), game=a.game,
-                   version=a.version)
-    asyncio.run(p.run(host, int(port), a.matches))
+                   version=a.version, stick=a.stick)
+    asyncio.run(p.run(host, int(port), a.matches, a.wait or float("inf")))
     if p.sim:
         print(f"[{p.name}] applied {p.sim.step} steps, checksum {p.sim.checksum():04X}, "
               f"desyncs {len(p.desyncs)}")

@@ -887,11 +887,56 @@ async def t_approve():
             relay.close()                           # (so the folder can go)
 
 
+async def t_request_tool():
+    """tools/request.py, the developers' script: its REQUEST is
+    protocol.py's, byte for byte; against a running relay it gets past the
+    CHALLENGE and stores a new code as pending (exit 0); a games.json code
+    is registered; a bad code is refused before anything is sent (exit 2)."""
+    here = Path(__file__).resolve().parent
+    sys.path.insert(0, str(here / "tools"))
+    import request as tool
+    out = []
+    cookie = bytes(range(1, 9))
+    for args in (("TOOL", "Tool Test", (2, 4), 25, 2, cookie), ("AB12", "x" * 20, (2, 2), 50, 0, bytes(8))):
+        mine, theirs = tool.request_msg(*args), P.request(*args[:5], cookie=args[5])
+        if mine != theirs:
+            out.append(f"request.py's REQUEST {mine.hex()} is not protocol.py's {theirs.hex()}")
+
+    def run(port, *args):
+        return subprocess.run([sys.executable, str(here / "tools" / "request.py"), "--relay", f"127.0.0.1:{port}",
+                               "--wait", "0.5", *args], capture_output=True, text=True)
+
+    async def before(relay, specs):
+        port = relay.port
+        relay.runs = {
+            "new": await asyncio.to_thread(run, port, "TOOL", "--title", "Tool Test", "--players", "2", "4",
+                                           "--rate", "25", "--delay", "2"),
+            "own": await asyncio.to_thread(run, port, "ARNA", "--title", "Arena", "--players", "2", "4",
+                                           "--rate", "25", "--delay", "2"),
+            "bad": await asyncio.to_thread(run, port, "tool", "--title", "Tool", "--players", "2", "4",
+                                           "--rate", "25", "--delay", "2"),
+        }
+    relay, ps = await session([], before=before)
+    r = relay.runs
+    if r["new"].returncode or "pending" not in r["new"].stdout:
+        out.append(f"new code: {r['new'].returncode} {r['new'].stdout!r} {r['new'].stderr!r}")
+    if not relay.challenges:
+        out.append("no CHALLENGE was sent for the new code")
+    s = relay.registry.get("TOOL")
+    if not s or s[0] != "pending" or s[1]["title"] != "Tool Test":
+        out.append(f"TOOL in the registry: {s}")
+    if r["own"].returncode or "registered" not in r["own"].stdout:
+        out.append(f"ARNA: {r['own'].returncode} {r['own'].stdout!r} {r['own'].stderr!r}")
+    if r["bad"].returncode != 2 or "CODE" not in r["bad"].stderr:
+        out.append(f"lower-case code: {r['bad'].returncode} {r['bad'].stderr!r}")
+    return out
+
+
 TESTS = [t_two_clean, t_two_lossy, t_four_lossy, t_desync_found, t_leave,
          t_countdown, t_groups, t_lobby_leave, t_result_ends, t_rejoin, t_late_joiner,
          t_stats, t_draw, t_taken, t_two_games, t_unknown_game,
          t_rename, t_lobby_rejoin, t_request, t_pending_play, t_approve, t_request_limits,
-         t_lobby_change, t_registry_broken, t_challenge, t_address_check, t_v3]
+         t_lobby_change, t_registry_broken, t_challenge, t_address_check, t_v3, t_request_tool]
 
 
 def main():

@@ -40,8 +40,11 @@ Games that use it:
 
 VEXAR (a VIC-X shoot-'em-up) is planned to use it later.
 
-The protocol, the design and the deployment notes are in
-[docs/relay.md](docs/relay.md).
+For developers of other games: [docs/guide.md](docs/guide.md) is the
+public guide (connecting, every message, registering a game, the limits),
+and `tools/request.py` asks the relay to register a game. The design and
+its history are in [docs/relay.md](docs/relay.md), and running the live
+relay in [deploy/README.md](deploy/README.md).
 
 ## Files
 
@@ -54,6 +57,9 @@ The protocol, the design and the deployment notes are in
 | `registry.py` | third-party games: the registry the relay reads, and the operator's command line |
 | `fakeplayer.py` | a fake C64 player speaking the same protocol, for tests |
 | `test_relay.py` | the tests |
+| `tools/request.py` | asks the relay to register a game, from a PC (for other games' developers; standalone) |
+| `docs/guide.md` | the public guide for other games' developers |
+| `deploy/` | the live relay's VM, service and push script |
 
 ## Running it
 
@@ -97,8 +103,8 @@ A fake player against a running relay:
 They run the relay and fake players over UDP on this machine, with packet
 loss and jitter, and check that every player applied exactly the relay's
 steps, desyncs and leaves are found, lobbies, groups, results, statistics,
-names, renames, game registration and the address check work. About 3
-minutes; 27 tests.
+names, renames, game registration, the address check and
+`tools/request.py` work. About 3 minutes; 28 tests.
 
 ## License
 
