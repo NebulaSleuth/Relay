@@ -3,7 +3,8 @@
 A guide for developers who want their networked C64 game to play through
 the relay at `arena.nebulasleuth.com`. It covers what the relay does, what
 your game must do, every message byte by byte, how to register your game,
-and the limits. It describes protocol version 4.
+and the limits. It describes protocol version 5. Clients of version 4 are
+still served; [section 7](#7-message-reference) says what differs.
 
 ## Contents
 
@@ -20,6 +21,8 @@ and the limits. It describes protocol version 4.
 11. [Registering your game](#11-registering-your-game)
 12. [Limits and etiquette](#12-limits-and-etiquette)
 13. [Examples](#13-examples)
+14. [The relay manager](#14-the-relay-manager)
+15. [Libraries for assembly, C and BASIC](#15-libraries-for-assembly-c-and-basic)
 
 ## 1. What the relay is
 
@@ -37,7 +40,8 @@ The relay provides:
   friends join with the same code. When enough players are in, a countdown
   starts, and at its end the match begins.
 - **Lockstep, with the relay as the clock.** During a match each C64 sends
-  one input byte per step, usually its joystick. At each tick the relay
+  its input each step: one byte, usually its joystick, or 2 or 4 bytes for
+  a game that needs more. At each tick the relay
   makes the next step from every player's latest input, and sends every
   player each step it does not have yet. Every machine runs the same steps
   in the same order, so every machine computes the same game. A slow or
@@ -53,17 +57,27 @@ The relay provides:
   plays as a guest and isn't recorded.
 
 The relay runs nothing of your game. It never sees your game state, only
-the input bytes, the checksums and the results.
+the inputs, the checksums and the results.
 
 ## 2. Is your game a fit?
 
 Your game can use the relay if all of these hold:
 
 - **2 to 4 players** in a match.
-- **One input byte per player per step.** Seven bits are yours: the relay
-  clears bit 7 of every input, and the value `$FF` in a step means "this
-  player has left". The usual choice is the joystick (bits 0-4 up, down,
-  left, right, fire), but the bits can mean anything your game decides.
+- **A small input per player per step: 1, 2 or 4 bytes**, the same for
+  every player, set when the game is registered (1 unless you ask for
+  more). In the first byte seven bits are yours: the relay clears its bit 7,
+  and `$FF` there means "this player has left". The other bytes are yours
+  whole. So 1 byte gives 7 bits, 2 give 15 and 4 give 31.
+  - **1 byte** is right for most action games: the joystick (bits 0-4 up,
+    down, left, right, fire), though the bits can mean anything your game
+    decides.
+  - **2 or 4 bytes** suit paddles or a mouse (an analogue value fills a
+    byte), many keys, or a command game: "unit 12 to (30,17)" in one step.
+  - Bigger costs little. A player's traffic grows, but stays small (see
+    *Bandwidth* in [section 8](#8-lockstep-in-detail)). With 4 bytes a
+    STEPS carries at most 15 steps instead of 16, so a player catching up
+    after a loss does so a little more slowly.
 - **A fixed step rate** of 1 to 50 steps a second. 25 is a good choice for
   an action game on a PAL machine (one step every second frame).
 - **A deterministic game.** Given the same start (the seed and the players)
@@ -142,8 +156,8 @@ requests "from" a victim and have the relay send its answers to the victim.
 So before the relay does anything for a new sender, it checks that the
 sender can receive at its address.
 
-Four requests carry a COOKIE as their last 8 bytes: HELLO, REGISTER (and
-RENAME), QUERY and REQUEST. The relay serves one only when its cookie is
+Six requests carry a COOKIE as their last 8 bytes: HELLO, REGISTER (and
+RENAME), QUERY, REQUEST, GAMES and RESET. The relay serves one only when its cookie is
 valid. Otherwise it does nothing and answers CHALLENGE, which carries a
 fresh cookie. CHALLENGE is 9 bytes, smaller than any request, so a forged
 request can never draw a larger answer.
@@ -151,7 +165,7 @@ request can never draw a larger answer.
 What your client does:
 
 1. Keep one cookie, all `$00` at first.
-2. Put it in every HELLO, REGISTER, QUERY and REQUEST.
+2. Put it in every HELLO, REGISTER, QUERY, REQUEST, GAMES and RESET.
 3. When a CHALLENGE comes, store its cookie and send the same request again
    with it. Do this whenever a CHALLENGE comes, at any point: the cookie
    expires.
@@ -187,8 +201,9 @@ The client (C) and the relay (R), in order:
    input delay, your slot and everyone's names. R repeats START until your
    first INPUT arrives, so ignore repeats. Steps count from 0.
 5. **Play.** Each step, C sends INPUT: the first step it does not have yet,
-   its input byte, and its latest checksum. At each tick R sends STEPS with
-   every step from the one you asked for onwards (at most 16 at a time).
+   its input, and its latest checksum. At each tick R sends STEPS with
+   every step from the one you asked for onwards (at most 16 at a time; 15
+   for 4-byte input).
    Run the steps in order. If two checksums differ, R sends DESYNC.
 6. **The round ends.** When your game sees the round end, C sends RESULT
    together with every INPUT until END comes. R waits up to 3 seconds for
@@ -199,41 +214,54 @@ The client (C) and the relay (R), in order:
 
 If the relay hears nothing from a player for about 3 seconds, the player
 has left: in a lobby its place is freed, and in a match its input becomes
-`$FF` from the next step on. BYE leaves at once.
+ABSENT (first byte `$FF`, the rest `$00`) from the next step on. BYE
+leaves at once.
 
 ## 7. Message reference
 
 Sizes include the type byte. Offsets count from the type byte at 0.
+*size* is the game's input size: 1, 2 or 4 bytes.
+
+**Version 4.** A client of version 4 sends HELLO and REQUEST without the
+input size byte (34 bytes each, the COOKIE at 26) and gets START without
+it (41 bytes). Everything else is the same as for a 1-byte game, so a
+version 4 client can play only games with 1-byte input: a version 4 HELLO
+for a wider game gets REFUSED 2.
 
 ### From the client
 
-#### `H` HELLO, 34 bytes
+#### `H` HELLO, 35 bytes
 
 | Offset | Bytes | Field |
 |--------|-------|-------|
 | 0 | 1 | `H` |
-| 1 | 1 | version: 4 |
+| 1 | 1 | version: 5 |
 | 2 | 4 | GAME |
 | 6 | 8 | NAME |
 | 14 | 4 | GROUP (all `$00`: quick match) |
 | 18 | 8 | TOKEN (all `$00`: a guest) |
-| 26 | 8 | COOKIE |
+| 26 | 1 | input size: 1, 2 or 4, as your game was built |
+| 27 | 8 | COOKIE |
 
-Joins a lobby. Send it every half second until START, as the lobby's
+Joins a lobby. If the input size is not the one the game is registered
+with, the answer is REFUSED 8: a build that disagrees with its
+registration fails in the lobby, not in the middle of a match. Send it every half second until START, as the lobby's
 keep-alive too. After a match it asks for a new lobby. Answered with
 WELCOME, REFUSED or CHALLENGE. A HELLO from a player already in the lobby
 is answered with WELCOME again. During a match a HELLO from a player whose
 START was lost brings START again.
 
-#### `I` INPUT, 8 bytes
+#### `I` INPUT, 7 + size bytes (8 for 1-byte input)
 
 | Offset | Bytes | Field |
 |--------|-------|-------|
 | 0 | 1 | `I` |
 | 1 | 2 | next: the first step you do not hold yet (counting only steps held in order), low 16 bits |
-| 3 | 1 | your input byte (bit 7 is ignored) |
-| 4 | 2 | checksum step: the step the checksum is for, low 16 bits; `$FFFF` for none |
-| 6 | 2 | checksum: of your game state after that step |
+| 3 | size | your input (bit 7 of its first byte is ignored) |
+| 3 + size | 2 | checksum step: the step the checksum is for, low 16 bits; `$FFFF` for none |
+| 5 + size | 2 | checksum: of your game state after that step |
+
+An INPUT of another size than the game's is dropped.
 
 Send one each step from START until END. The relay uses your latest input
 for the next step it makes. See [section 8](#8-lockstep-in-detail).
@@ -295,22 +323,50 @@ tells them apart. Answered with KEY (or CHALLENGE). See
 Asks for a page of the game's leaderboard. Answered with PAGE, REFUSED or
 CHALLENGE.
 
-#### `G` REQUEST, 34 bytes
+#### `G` REQUEST, 35 bytes
 
 | Offset | Bytes | Field |
 |--------|-------|-------|
 | 0 | 1 | `G` |
-| 1 | 1 | version: 4 |
+| 1 | 1 | version: 5 |
 | 2 | 4 | GAME: the code you ask for |
 | 6 | 16 | title: 1-16 printable ASCII characters, padded with `$00` |
 | 22 | 1 | fewest players, 2-4 |
 | 23 | 1 | most players, from the fewest to 4 |
 | 24 | 1 | step rate in Hz, 1-50 |
 | 25 | 1 | input delay in steps, 0-8 |
-| 26 | 8 | COOKIE |
+| 26 | 1 | input size: 1, 2 or 4 bytes |
+| 27 | 8 | COOKIE |
 
 Asks for your game to be registered. Answered with STATUS, REFUSED or
 CHALLENGE. See [section 11](#11-registering-your-game).
+
+#### `U` GAMES, 10 bytes
+
+| Offset | Bytes | Field |
+|--------|-------|-------|
+| 0 | 1 | `U` |
+| 1 | 1 | page, from 0 |
+| 2 | 8 | COOKIE |
+
+Asks for a page of the games that have a leaderboard (registered and
+approved), 6 a page, by code. Answered with LIST (or CHALLENGE).
+
+#### `X` RESET, 29 bytes
+
+| Offset | Bytes | Field |
+|--------|-------|-------|
+| 0 | 1 | `X` |
+| 1 | 4 | GAME; all `$00`: every game |
+| 5 | 8 | NAME |
+| 13 | 8 | the name's TOKEN |
+| 21 | 8 | COOKIE |
+
+Removes the name's recorded results in that game, or in every game, so it
+leaves those leaderboards. The matches themselves stay, for the other
+players in them. It cannot be undone. Answered with CLEARED (or
+CHALLENGE). One RESET a second from an address (shared with REGISTER);
+faster repeats are dropped.
 
 ### From the relay
 
@@ -346,12 +402,13 @@ no harm.
 | Reason | Meaning |
 |--------|---------|
 | 1 | *(reserved: lobby full; not sent today)* |
-| 2 | this protocol version is not served |
+| 2 | this protocol version is not served; or a version 4 HELLO for a game whose input is not 1 byte |
 | 3 | *(reserved: match running; not sent today)* |
 | 4 | a bad NAME or GROUP |
 | 5 | the name is registered and the TOKEN does not fit (or none was sent) |
 | 6 | no such game: unknown, denied or removed. Also sent to the players of a waiting lobby when its game is denied or removed |
 | 7 | the game awaits approval: it may play only in a private group, and has no leaderboard yet |
+| 8 | the HELLO's input size is not the game's: build with the size it is registered with |
 
 #### `L` LOBBY, 40 bytes
 
@@ -370,7 +427,7 @@ A third or fourth player doesn't restart it. If players leave and fewer
 than the fewest remain, it stops. When the lobby is full, the match starts
 at once.
 
-#### `S` START, 41 bytes
+#### `S` START, 42 bytes
 
 | Offset | Bytes | Field |
 |--------|-------|-------|
@@ -381,20 +438,23 @@ at once.
 | 7 | 1 | input delay in steps |
 | 8 | 1 | your slot |
 | 9 | 32 | NAMES |
+| 41 | 1 | the input size |
 
 The match starts at step 0. Repeated until your first INPUT arrives.
 
-#### `T` STEPS, 5 + 4 × count bytes (at most 69)
+#### `T` STEPS, 5 + 4 × size × count bytes (at most 250)
 
 | Offset | Bytes | Field |
 |--------|-------|-------|
 | 0 | 1 | `T` |
 | 1 | 2 | the first step in this message, low 16 bits |
-| 3 | 1 | count: how many steps, 1-16 |
-| 4 | 1 | bytes per step: 4 |
-| 5 | 4 × count | the steps: for each, one input byte per slot, slots 0-3 |
+| 3 | 1 | count: how many steps, 1-16 (1-15 for 4-byte input) |
+| 4 | 1 | bytes per step: 4 × size (4, 8 or 16) |
+| 5 | 4 × size × count | the steps: for each, every slot's input in turn, slots 0-3 |
 
-A slot not in the match, or whose player has left, holds `$FF`.
+A slot not in the match, or whose player has left, holds ABSENT: its first
+byte `$FF`, the rest `$00`. A STEPS is at most 69 bytes for 1-byte input,
+133 for 2 and 245 for 4, so a 250-byte READ always takes a whole one.
 
 #### `D` DESYNC, 4 bytes
 
@@ -456,6 +516,37 @@ A row:
 
 Values over 65535 show as 65535.
 
+#### `V` LIST, 4 + 38 × rows bytes (at most 232)
+
+| Offset | Bytes | Field |
+|--------|-------|-------|
+| 0 | 1 | `V` |
+| 1 | 1 | page |
+| 2 | 1 | the number of games in all |
+| 3 | 1 | rows on this page, 0-6 |
+| 4 | 38 × rows | the rows |
+
+A row:
+
+| Offset | Bytes | Field |
+|--------|-------|-------|
+| 0 | 4 | GAME |
+| 4 | 16 | title, ASCII, padded with `$00` |
+| 20 | 8 | the name of the score count (for example KILLS), padded with `$00` |
+| 28 | 8 | the name of the other count (for example DEATHS) |
+| 36 | 2 | the number of ranked players |
+
+#### `Z` CLEARED, 8 bytes
+
+| Offset | Bytes | Field |
+|--------|-------|-------|
+| 0 | 1 | `Z` |
+| 1 | 4 | GAME, as the RESET sent it |
+| 5 | 1 | status: 0 done, 1 the name is not registered or the TOKEN is not its, 2 no such game |
+| 6 | 2 | how many results were removed |
+
+A repeated RESET (its first CLEARED lost) answers 0 removed.
+
 #### `A` STATUS, 6 bytes
 
 | Offset | Bytes | Field |
@@ -491,7 +582,7 @@ counting only steps held without a gap. If you hold steps 0-41 and 44,
 late step and never a hole. A STEPS can overlap steps you already hold:
 keep what you have.
 
-**Your input.** The relay takes your latest INPUT's byte for the next step
+**Your input.** The relay takes the input in your latest INPUT for the next step
 it makes. A late INPUT just lands in a later step, so you never wait for
 your own input to come back before you send the next one. You see your own
 input when it arrives in STEPS, like everyone else's. Run your game on the
@@ -503,8 +594,8 @@ before you begin to run them. It is a buffer against jitter. Then run one
 step each time one is due, and catch up (run two) when you fall more than
 the delay behind. A delay of 1 or 2 suits 25 steps a second.
 
-**Players leaving.** A slot is `$FF` in every step from the one where its
-player left. Every machine sees the leave at the same step, so your game
+**Players leaving.** A slot's first byte is `$FF` in every step from the
+one where its player left. Every machine sees the leave at the same step, so your game
 can drop the player's ship, car or whatever, deterministically. The match
 goes on as long as one player is left: when the others have gone, your game
 decides what happens (for example, the last player wins the round and
@@ -524,9 +615,18 @@ match is over (END 2) and recorded. If not, END 3, and nothing is recorded.
 A player who left during the match is recorded as having played it, never
 as its winner.
 
-**Bandwidth.** At 25 steps a second a player sends 8-byte INPUTs (12-byte
-RESULTs at the end) and receives a 9-byte STEPS per tick when nothing is
-lost: about 200 and 225 bytes a second, plus UDP and IP headers.
+**Bandwidth.** At 25 steps a second, with 1-byte input, a player sends
+8-byte INPUTs (12-byte RESULTs at the end) and receives a 9-byte STEPS per
+tick when nothing is lost: about 200 and 225 bytes a second, plus UDP and IP
+headers. With 4-byte input it is 11-byte INPUTs and 21-byte STEPS: about 275
+and 525 bytes a second.
+
+**Timing on an Ultimate.** A READ with nothing waiting doesn't answer at
+once: it waits 40 ms (the socket's receive timeout), two PAL frames or
+more. So time your INPUTs by a clock (your raster interrupt's frame count,
+or the KERNAL's jiffy clock at `$A2`), not by how many READs you made, and
+don't count frames by watching the raster across a READ: it can't tell
+how many went by.
 
 ## 9. Names and tokens
 
@@ -577,13 +677,23 @@ unknown game gets REFUSED 6.
 
 A game must be registered before the relay serves it, and its code is how
 the relay knows it. Pick a 4-character code (A-Z, 0-9), then ask for it
-with REQUEST, from the C64 or from a PC.
+with REQUEST, from the C64 or from a PC, or on the relay's web site.
+
+**On the web site:** the *Register a game* page asks for the same settings
+as REQUEST (the input size among them), and also takes your game's logo and a way to reach you. The
+logo is a PNG of at most 64 KB, each side 16-1024 pixels; the site shows it
+at about 3:1 (384 x 128 is a good size), on a black background, with
+pixels kept sharp. Once your game is approved, its logo is on the site's
+games page and above its leaderboard. Only the operator sees your contact.
+A REQUEST from a C64 or a PC carries no logo; ask the operator to add one.
 
 **From a PC:** `tools/request.py`, published with this guide, sends the
 REQUEST, gets past the CHALLENGE, and prints the answer. It needs Python 3
 and nothing else:
 
     python request.py ABCD --title "My Game" --players 2 4 --rate 25 --delay 2
+
+Add `--input 2` (or 4) for a game with more than 1 byte of input.
 
 **What the answer means:**
 
@@ -600,8 +710,8 @@ and nothing else:
 **While it is pending,** your game can already be tested:
 
 - Lobbies with a GROUP code work. Quick match gets REFUSED 7.
-- It plays with the players, step rate and input delay you asked for, a
-  countdown of 20 seconds, and at most 10 minutes a match.
+- It plays with the players, step rate, input delay and input size you
+  asked for, a countdown of 20 seconds, and at most 10 minutes a match.
 - Nothing is recorded, even for registered names, and QUERY gets REFUSED 7.
 
 **Once approved,** your game gets quick match, recorded results and a
@@ -662,16 +772,17 @@ A guest named ALICE asks for quick match in game `TEST`, with no cookie
 yet:
 
     48                         H
-    04                         version 4
+    05                         version 5
     54 45 53 54                GAME  "TEST"
     41 4C 49 43 45 00 00 00    NAME  "ALICE"
     00 00 00 00                GROUP quick match
     00 00 00 00 00 00 00 00    TOKEN none: a guest
+    01                         input: 1 byte
     00 00 00 00 00 00 00 00    COOKIE none yet
 
-The relay answers `43` and 8 bytes of cookie. Send the same 34 bytes again
+The relay answers `43` and 8 bytes of cookie. Send the same 35 bytes again
 with those 8 in the last 8 places, and WELCOME comes back, for example
-`57 04 00 04` (version 4, slot 0, at most 4).
+`57 05 00 04` (version 5, slot 0, at most 4).
 
 ### An INPUT and its STEPS
 
@@ -688,6 +799,12 @@ and `$0133`:
 Step `$0132`: slot 0 still, slot 1 fire, slots 2 and 3 empty. Step `$0133`:
 slot 0 right (bit 3), slot 1 fire.
 
+The same step `$0132` in a game with 2-byte input, where the second byte is
+a paddle: the INPUT carries 2 bytes (`49 32 01 10 80 2C 01 3C 5A`), and each
+row of the STEPS is 8 bytes, with ABSENT as `FF 00`:
+
+    54 32 01 01 08   00 47 10 80 FF 00 FF 00
+
 ### A client in Python
 
 The round trip of [section 5](#5-the-address-check), and a guest joining
@@ -702,9 +819,9 @@ which isn't registered and gets REFUSED 6.
     def pad(text, n):
         return text.encode("ascii")[:n].ljust(n, b"\0")
 
-    def hello(game, name, group="", token=bytes(8), cookie=bytes(8)):
-        return (b"H" + bytes([4]) + pad(game, 4) + pad(name, 8) + pad(group, 4)
-                + token + cookie)
+    def hello(game, name, group="", token=bytes(8), size=1, cookie=bytes(8)):
+        return (b"H" + bytes([5]) + pad(game, 4) + pad(name, 8) + pad(group, 4)
+                + token + bytes([size]) + cookie)
 
     def ask(sock, msg, want):
         """Send msg every half second until an answer of a type in want
@@ -734,3 +851,82 @@ which isn't registered and gets REFUSED 6.
 
 After WELCOME, keep sending the same HELLO every half second and read the
 LOBBY messages until START comes.
+
+## 14. The relay manager
+
+Players manage their name in two places, and your game can offer the first.
+
+**On the C64.** `client/relaymgr.inc`, published with this guide, is a
+full-screen manager for ca65 that any game can include and call with
+`jsr rm::run`. It shows the player's name and token, changes the name
+(registering it, or renaming it with its results), lists the games on the
+relay with their leaderboards, and resets the player's history in one game
+or in all. It reads and writes `VICX.ID` and reads `VICX.RLY`, as every
+VIC-X game does, so a name set there is the name in every game.
+It runs without the KERNAL and puts back what it changes: see the comments
+at the top of the file. `client/relaymgr.s` builds it as a program on its
+own, `RELAYMGR.PRG`.
+
+`VICX.ID` is 16 bytes: the NAME (8, ASCII, padded with `$00`), then its
+TOKEN (8; all `$00` for a guest). It sits at the root of `/SD`, else
+`/Usb0`, else `/Usb1`, else in the Ultimate's home folder. If your game
+keeps the player's name, keeping it in `VICX.ID` lets players carry one
+name from game to game.
+
+**In a browser.** If the relay's operator runs its web pages, the same
+things can be done there: the leaderboards for anyone, and for a player
+logged in with the name and token (typed, or read from `VICX.ID` by the
+browser), rename, reset and a fresh `VICX.ID` to download. After a rename
+on the web, the `VICX.ID` on the C64 still names the old name: replace it
+with the downloaded one, or the C64 plays as a guest.
+
+## 15. Libraries for assembly, C and BASIC
+
+Three starting points, on the relay's web site under *Developers* (and in
+`sdk/` of the relay's repository). Each talks to the Ultimate's command
+interface itself, opens the UDP socket, reads `VICX.RLY` and `VICX.ID`
+like every VIC-X game, and answers the address check.
+
+**Assembly: `relay.inc`** (ca65, ASCII strings: assemble with `-t none`).
+Include it, then:
+
+    jsr relay::init        ; the command interface; VICX.RLY and VICX.ID
+    jsr relay::open        ; the socket
+    jsr relay::hello       ; HELLO built in relay::tx (A = its length)
+    jsr relay::send
+    jsr relay::recv        ; A = a datagram's length (0: none), in relay::rx
+
+It builds every message from fields you set (`relay::game`, `group`,
+`next`, `inp`, `sumstep`, `sum`, the RESULT's) and keeps the cookie of
+any CHALLENGE it reads. Set `RELAY_INPUT = 2` (or 4) before the include for
+a game registered with that input size: `relay::inp` is then that many
+bytes (`relay::stick` is its first), a STEPS row is `relay::ROWLEN` bytes,
+and `relay::size_ok` checks a START's size. `relay::ask` sends a one-off request (REGISTER,
+QUERY) until its answer comes. It uses no KERNAL and two zero-page bytes
+(`RELAY_ZP`, default `$FB`): about 1.4 KB of code and 0.9 KB of buffers.
+
+`example.s` is **DOTS**, a whole lockstep game in some 600 lines: each
+player moves a digit with the joystick. It joins a group, runs every step
+from the relay in order, sends a checksum every 25 steps, and at the end
+sends a RESULT every machine has worked out the same way. It times its
+INPUTs with the KERNAL's jiffy clock (see *Timing on an Ultimate* in
+[section 8](#8-lockstep-in-detail)). Build it with `ca65 -t none
+example.s` and `ld65 -C example.cfg`, and change its game code and group
+to yours. Built with `-D RELAY_INPUT=2` it reads and sends 2-byte input.
+
+**C: `relay.h` and `relay.c`** (cc65, `cl65 -t c64`). The same as
+`relay.inc`: `relay_init`, `relay_open`, `relay_send`, `relay_recv`,
+`relay_ask`, and a function that builds each message. Build with
+`-DRELAY_INPUT=2` (or 4) for a wider input: `relay_input` takes a pointer
+to that many bytes, and `relay_size_ok` checks a START. The c64 target turns
+character literals into PETSCII, and the relay speaks ASCII, so write game
+codes and names as bytes (`relay.c` and `example.c` show how). `example.c`
+shows a game's leaderboard.
+
+**BASIC: `relay.bas`** (and `relay.prg`, ready to LOAD and RUN) shows a
+game's leaderboard with PEEK and POKE on the command interface
+(`$DF1C`-`$DF1F`, 56604-56607). BASIC is too slow for lockstep at 25 steps
+a second, but fine for the one-off requests: a leaderboard, registering a
+name, or a lobby for a slow game. Upper-case PETSCII letters are ASCII's
+capitals, so strings typed on the C64 go to the relay as they are. Change
+the host in line 30 to reach another relay.

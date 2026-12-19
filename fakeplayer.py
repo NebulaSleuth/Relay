@@ -7,7 +7,7 @@
     python fakeplayer.py [--relay 127.0.0.1:6465] [--name BOT] [--group CODE]
                          [--loss 0.1] [--jitter 0.02] [--leave-at N]
                          [--corrupt-at N] [--result-at N] [--matches N]
-                         [--wait SECONDS] [--stick BYTE]
+                         [--wait SECONDS] [--stick BYTE] [--input 1|2|4]
 
 Joins the relay (a lobby: QUICK MATCH, or --group's), waits for START,
 sends a joystick byte (from its own random script) every step, applies the
@@ -17,7 +17,8 @@ game (Sim), and reports a state checksum every SUM_EVERY steps. At
 END. --matches plays that many games, back to a lobby after each; --wait
 is how long it waits in a lobby for a game (default 30 s, 0: for ever).
 --stick sends that byte every step instead (X-Racer: 0x40, MP_BOT, hands
-the car to the game's own AI on every machine).
+the car to the game's own AI on every machine). --input is the game's
+input size (protocol version 5): the stick byte, then random bytes.
 --loss drops that share of packets both ways and --jitter delays
 incoming ones by up to that many seconds, to exercise the relay's resends.
 --leave-at stops answering at that step; --corrupt-at changes its own state
@@ -39,7 +40,8 @@ UP, DOWN, LEFT, RIGHT, FIRE = 1, 2, 4, 8, 16
 class Sim:
     """A stand-in for the game's step: 16-bit maths only, like the 6510's."""
 
-    def __init__(self, seed, mask):
+    def __init__(self, seed, mask, size=1):
+        self.size = size                      # input bytes a player (the first: the stick)
         self.rng = (seed & 0xFFFF) or 1
         self.present = mask
         self.x = [(seed >> (8 * i)) & 0xFF for i in range(P.MAX_PLAYERS)]
@@ -56,7 +58,9 @@ class Sim:
         return r
 
     def apply(self, row):
-        for i, v in enumerate(row):
+        n = self.size
+        for i in range(P.MAX_PLAYERS):
+            v, more = row[i * n], row[i * n + 1:i * n + n]
             if not self.present >> i & 1:
                 continue
             if v == P.ABSENT:
@@ -65,7 +69,7 @@ class Sim:
             dx = (v & RIGHT and 3) - (v & LEFT and 3)
             dy = (v & DOWN and 3) - (v & UP and 3)
             self.x[i] = (self.x[i] + dx) & 0x3FF
-            self.y[i] = (self.y[i] + dy) & 0x3FF
+            self.y[i] = (self.y[i] + dy + sum(more)) & 0x3FF     # (the other bytes count too)
             if v & FIRE and self.next_random() & 7 == 0:
                 self.score[i] = (self.score[i] + 1) & 0xFFFF
         self.step += 1
@@ -87,8 +91,10 @@ def winner(score):
 class FakePlayer(asyncio.DatagramProtocol):
     def __init__(self, name="BOT", loss=0.0, jitter=0.0, leave_at=None, corrupt_at=None,
                  script_seed=None, quiet=False, sums=True, group="", result_at=None, token=b"",
-                 game=P.ARENA, version=P.VERSION, stick=None):
+                 game=P.ARENA, version=P.VERSION, stick=None, size=1):
         self.report_sums = sums
+        self.size = size                      # the game's input size (version 5)
+        self.more = bytes(size - 1)           # the input after the stick byte
         self.stick = stick                    # a fixed stick byte, else the random script
         self.version, self.cookie = version, b""   # (version 4: the latest CHALLENGE's cookie)
         self.challenges = 0
@@ -148,7 +154,7 @@ class FakePlayer(asyncio.DatagramProtocol):
         elif t == P.LOBBY and self.sim is None:
             self.lobbies.append((f["state"], f["seconds"], f["names"]))
         elif t == P.START and self.sim is None:
-            self.sim = Sim(f["seed"], f["mask"])
+            self.sim = Sim(f["seed"], f["mask"], f["size"] if self.version >= 5 else 1)
             self.slot = f["slot"]
             self.rate = f["rate"]
             self.names = f["names"]
@@ -214,7 +220,8 @@ class FakePlayer(asyncio.DatagramProtocol):
             if loop.time() > give_up:
                 self.say("no game started")
                 return False
-            self.send(P.hello(self.name, self.group, self.token, self.game, self.version, self.cookie))
+            self.send(P.hello(self.name, self.group, self.token, self.game, self.version, self.cookie,
+                              self.size))
             try:
                 await asyncio.wait_for(asyncio.shield(self.started.wait()), 0.25)
             except asyncio.TimeoutError:
@@ -234,8 +241,9 @@ class FakePlayer(asyncio.DatagramProtocol):
                 self.joystick = self.stick
             elif self.script.random() < 0.1:     # a new joystick position now and then
                 self.joystick = self.script.randrange(32)
+                self.more = bytes(self.script.randrange(256) for _ in range(self.size - 1))
             ss, sv = self.last_sum if self.last_sum and self.report_sums else (P.NO_SUM, 0)
-            self.send(P.input_msg(self.sim.step, self.joystick, ss, sv))
+            self.send(P.input_msg(self.sim.step, bytes([self.joystick]) + self.more, ss, sv))
             if self.result_at is not None and self.sim.step >= self.result_at:
                 k = self.sim.score_at_result
                 self.send(P.result(self.result_at, winner(k), k))
@@ -286,9 +294,10 @@ async def ask(host, port, msg, want, tries=5, local=None):
         tr.close()
 
 
-async def request(host, port, game, title, players, rate, delay, tries=5):
+async def request(host, port, game, title, players, rate, delay, tries=5, version=P.VERSION, size=1):
     """REQUEST (with the address check): STATUS or REFUSED, or (None, None)."""
-    return await ask(host, port, P.request(game, title, players, rate, delay), (P.STATUS, P.REFUSED), tries)
+    return await ask(host, port, P.request(game, title, players, rate, delay, version, size=size),
+                     (P.STATUS, P.REFUSED), tries)
 
 
 async def register(host, port, name, version=P.VERSION):
@@ -317,13 +326,15 @@ def main():
                     help="seconds in a lobby before giving up (0: for ever)")
     ap.add_argument("--version", type=int, default=P.VERSION, choices=P.VERSIONS,
                     help="the protocol version to speak (3: as the games shipped before the address check)")
+    ap.add_argument("--input", type=int, default=1, choices=P.INPUT_SIZES,
+                    help="the game's input size, bytes a step (version 5)")
     ap.add_argument("--no-sums", action="store_true",
                     help="report no checksums (playing with real C64s: this Sim is not their game)")
     a = ap.parse_args()
     host, port = a.relay.rsplit(":", 1)
     p = FakePlayer(a.name, a.loss, a.jitter, a.leave_at, a.corrupt_at, sums=not a.no_sums,
                    group=a.group, result_at=a.result_at, token=bytes.fromhex(a.token), game=a.game,
-                   version=a.version, stick=a.stick)
+                   version=a.version, stick=a.stick, size=a.input)
     asyncio.run(p.run(host, int(port), a.matches, a.wait or float("inf")))
     if p.sim:
         print(f"[{p.name}] applied {p.sim.step} steps, checksum {p.sim.checksum():04X}, "

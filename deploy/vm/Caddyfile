@@ -1,0 +1,25 @@
+# Caddy: HTTPS for the relay's web pages (install.sh puts this in
+# /etc/caddy/Caddyfile). Caddy gets and renews the certificate from Let's
+# Encrypt by itself; it needs TCP 80 and 443 forwarded to this VM. Plain
+# HTTP on port 80 redirects to HTTPS.
+#
+# The relay serves the pages on 127.0.0.1:8080 with --web-proxy, so it takes
+# the visitor's address from X-Forwarded-For (Caddy sets it).
+
+arena.nebulasleuth.com {
+	encode gzip
+
+	# the admin pages: from this network only (the relay checks too)
+	@admin_outside {
+		path /admin /admin/*
+		not remote_ip private_ranges
+	}
+	respond @admin_outside "not found" 404
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	reverse_proxy 127.0.0.1:8080
+}

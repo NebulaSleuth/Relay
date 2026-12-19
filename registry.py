@@ -12,6 +12,7 @@ operator approves them (docs/relay.md 6.12).
     python registry.py [--db registry.db] add CODE --title T --players MIN MAX
                                               --rate HZ --delay STEPS [settings]
     python registry.py [--db registry.db] remove CODE
+    python registry.py [--db registry.db] logo CODE FILE.png | logo CODE --clear
 
 settings: --title T --players MIN MAX --rate HZ --delay STEPS
           --countdown S --max-minutes M --score WORD --other WORD
@@ -48,7 +49,8 @@ RANK_KEYS = ("wins", "score", "other", "matches")
 
 # what a REQUEST does not carry; the operator may change any of them at approve
 DEFAULTS = {"countdown": 20, "max_minutes": 10, "score": "SCORE", "other": "OTHER",
-            "rank": ["wins", "score", "-other"]}
+            "rank": ["wins", "score", "-other"], "input": 1}
+INPUT_SIZES = (1, 2, 4)                 # input bytes a player a step (protocol.py: version 5)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS games (
@@ -59,7 +61,50 @@ CREATE TABLE IF NOT EXISTS games (
     decided REAL,
     source TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS extras (
+    code TEXT PRIMARY KEY,
+    logo BLOB,
+    contact TEXT
+);
 """
+LOGO_MAX = 64 * 1024                    # bytes
+LOGO_SIZE = (16, 1024)                  # each side, pixels
+
+
+def check_logo(data):
+    """None when data is a usable logo (a whole PNG, LOGO_MAX bytes at most,
+    each side 16-1024 pixels), else what is wrong."""
+    import struct
+    import zlib
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        return "no file"
+    if len(data) > LOGO_MAX:
+        return f"the logo is {len(data)} bytes; at most {LOGO_MAX}"
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return "the logo must be a PNG"
+    at, first, last = 8, None, None
+    while at < len(data):
+        if at + 12 > len(data):
+            return "the PNG is cut short"
+        n, kind = struct.unpack(">I4s", data[at:at + 8])
+        if at + 12 + n > len(data):
+            return "the PNG is cut short"
+        chunk = data[at + 4:at + 8 + n]
+        if zlib.crc32(chunk) != struct.unpack(">I", data[at + 8 + n:at + 12 + n])[0]:
+            return "the PNG is damaged"
+        if first is None:
+            first = (kind, data[at + 8:at + 8 + n])
+        last = kind
+        at += 12 + n
+        if kind == b"IEND":
+            break
+    if first is None or first[0] != b"IHDR" or len(first[1]) != 13 or last != b"IEND" or at != len(data):
+        return "the PNG is damaged"
+    w, h = struct.unpack(">II", first[1][:8])
+    lo, hi = LOGO_SIZE
+    if not (lo <= w <= hi and lo <= h <= hi):
+        return f"the logo is {w} x {h} pixels; each side {lo}-{hi}"
+    return None
 
 
 def check_code(code):
@@ -87,6 +132,9 @@ def check_settings(s):
         v = s.get(key)
         if not isinstance(v, str) or not 1 <= len(v) <= 8 or not set(v) <= CODE_CHARS | {"-"}:
             return f"{key}: 1-8 of A-Z 0-9 -"
+    v = s.get("input", 1)
+    if v not in INPUT_SIZES or isinstance(v, bool):
+        return "input: 1, 2 or 4 bytes"
     r = s.get("rank")
     if not (isinstance(r, list) and r and all(isinstance(k, str) and k.removeprefix("-") in RANK_KEYS for k in r)):
         return f"rank: keys from {', '.join(RANK_KEYS)}, '-' first for fewest"
@@ -188,7 +236,34 @@ class Registry:
 
     def remove(self, code):
         with self.db:
+            self.db.execute("DELETE FROM extras WHERE code = ?", (code,))
             return self.db.execute("DELETE FROM games WHERE code = ?", (code,)).rowcount > 0
+
+    def logo(self, code):
+        """The game's logo (PNG bytes) or None."""
+        row = self.db.execute("SELECT logo FROM extras WHERE code = ?", (code,)).fetchone()
+        return bytes(row[0]) if row and row[0] else None
+
+    def contact(self, code):
+        row = self.db.execute("SELECT contact FROM extras WHERE code = ?", (code,)).fetchone()
+        return row[0] if row else None
+
+    def set_extras(self, code, logo=None, contact=None, clear_logo=False):
+        """Store a logo and/or a contact for a code the registry has (None:
+        leave as it is); None or what is wrong."""
+        if self.get(code) is None:
+            return f"{code}: not in the registry"
+        if logo is not None:
+            why = check_logo(logo)
+            if why:
+                return why
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO extras (code) VALUES (?)", (code,))
+            if logo is not None or clear_logo:
+                self.db.execute("UPDATE extras SET logo = ? WHERE code = ?", (logo, code))
+            if contact is not None:
+                self.db.execute("UPDATE extras SET contact = ? WHERE code = ?", (contact, code))
+        return None
 
 
 def main():
@@ -207,6 +282,7 @@ def main():
         c.add_argument("--players", type=int, nargs=2, metavar=("MIN", "MAX"), required=need)
         c.add_argument("--rate", type=int, required=need)
         c.add_argument("--delay", type=int, required=need)
+        c.add_argument("--input", type=int, choices=INPUT_SIZES, help="input bytes a player a step (1)")
         c.add_argument("--countdown", type=int)
         c.add_argument("--max-minutes", type=int)
         c.add_argument("--score")
@@ -215,6 +291,10 @@ def main():
                        help="KEY,KEY,... with '=': --rank=wins,score,-other")
     sub.add_parser("deny").add_argument("code")
     sub.add_parser("remove").add_argument("code")
+    lg = sub.add_parser("logo", help="set (FILE, a PNG) or clear (--clear) a game's logo")
+    lg.add_argument("code")
+    lg.add_argument("file", nargs="?")
+    lg.add_argument("--clear", action="store_true")
     a = ap.parse_args()
     reg = Registry(a.db)
     try:
@@ -233,7 +313,7 @@ def run(a, reg):
         for c, st, s, req, src in rows:
             s = json.loads(s)
             print(f"{c}  {st:8}  {s['title']:16}  players {s['players'][0]}-{s['players'][1]}  "
-                  f"rate {s['rate']}  delay {s['delay']}  {time.strftime('%Y-%m-%d %H:%M', time.localtime(req))}"
+                  f"rate {s['rate']}  delay {s['delay']}  input {s.get('input', 1)}  {time.strftime('%Y-%m-%d %H:%M', time.localtime(req))}"
                   f"  {src}")
         if not rows:
             print("no games")
@@ -243,10 +323,21 @@ def run(a, reg):
         if row is None:
             sys.exit(f"{code}: not in the registry")
         st, s, req, dec, src = row
+        logo = reg.logo(code)
         print(json.dumps({"code": code, "status": st, "source": src,
                           "requested": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(req)),
                           "decided": dec and time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(dec)),
+                          "contact": reg.contact(code), "logo": f"{len(logo)} bytes" if logo else None,
                           "settings": s}, indent=2))
+        return 0
+    if a.cmd == "logo":
+        if a.clear == bool(a.file):
+            sys.exit("logo CODE FILE, or logo CODE --clear")
+        why = reg.set_extras(code, clear_logo=True) if a.clear else \
+            reg.set_extras(code, logo=Path(a.file).read_bytes())
+        if why:
+            sys.exit(why)
+        print(f"{code}: logo {'cleared' if a.clear else 'set'}")
         return 0
     if a.cmd == "remove":
         if not reg.remove(code):
@@ -261,7 +352,8 @@ def run(a, reg):
         changes = {k: v for k, v in (("title", a.title), ("players", a.players), ("rate", a.rate),
                                      ("delay", a.delay), ("countdown", a.countdown),
                                      ("max_minutes", a.max_minutes), ("score", a.score and a.score.upper()),
-                                     ("other", a.other and a.other.upper()), ("rank", a.rank))
+                                     ("other", a.other and a.other.upper()), ("rank", a.rank),
+                                     ("input", a.input))
                    if v is not None}
         why = reg.decide(code, "approved", changes) if a.cmd == "approve" else reg.add(code, changes)
     if why:

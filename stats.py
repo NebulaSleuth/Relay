@@ -109,6 +109,80 @@ class Stats:
             self.db.execute("UPDATE results SET name = ? WHERE name = ?", (new, old))
         return True
 
+    def reset(self, name, token, game=None):
+        """name's recorded results removed, in game or (None) every game, so
+        it leaves those leaderboards; the matches stay for the other
+        players. The number removed, or None when the name is not
+        registered or the token is not its."""
+        if self.check(name, token) != "ok":
+            return None
+        with self.db:
+            if game:
+                cur = self.db.execute("DELETE FROM results WHERE name = ? AND match_id IN "
+                                      "(SELECT id FROM matches WHERE game = ?)", (name, game))
+            else:
+                cur = self.db.execute("DELETE FROM results WHERE name = ?", (name,))
+        return cur.rowcount
+
+    # --- the operator's (the admin pages; no token needed) ----------------------
+    def players(self, like=""):
+        """Every registered name (or those containing like): (name, created,
+        last_seen, results)."""
+        return self.db.execute(
+            "SELECT p.name, p.created, p.last_seen, (SELECT COUNT(*) FROM results r WHERE r.name = p.name) "
+            "FROM players p WHERE p.name LIKE ? ESCAPE '\\' ORDER BY p.name",
+            ("%" + like.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%",)).fetchall()
+
+    def delete_player(self, name):
+        """The name and its recorded results gone (the matches stay for the
+        other players); the name is free again. False when not registered."""
+        with self.db:
+            self.db.execute("DELETE FROM results WHERE name = ?", (name,))
+            return self.db.execute("DELETE FROM players WHERE name = ?", (name,)).rowcount > 0
+
+    def admin_reset(self, name, game=None):
+        """name's results removed (in game, or every game), as reset() but
+        without the token; the number removed."""
+        with self.db:
+            if game:
+                return self.db.execute("DELETE FROM results WHERE name = ? AND match_id IN "
+                                       "(SELECT id FROM matches WHERE game = ?)", (name, game)).rowcount
+            return self.db.execute("DELETE FROM results WHERE name = ?", (name,)).rowcount
+
+    def admin_rename(self, old, new):
+        """True renamed, False the new name taken, None the old one not registered."""
+        with self.db:
+            if not self.db.execute("SELECT 1 FROM players WHERE name = ?", (old,)).fetchone():
+                return None
+            if self.db.execute("SELECT 1 FROM players WHERE name = ?", (new,)).fetchone():
+                return False
+            self.db.execute("UPDATE players SET name = ? WHERE name = ?", (new, old))
+            self.db.execute("UPDATE results SET name = ? WHERE name = ?", (new, old))
+        return True
+
+    def new_token(self, name):
+        """A new token for a registered name (its owner lost it); the old one
+        stops working. The token, or None when not registered."""
+        token = secrets.token_bytes(8)
+        with self.db:
+            n = self.db.execute("UPDATE players SET token_hash = ? WHERE name = ?",
+                                (token_hash(token), name)).rowcount
+        return token if n else None
+
+    def ranked(self, game):
+        """How many players game's leaderboard has."""
+        return self.db.execute("SELECT COUNT(DISTINCT r.name) FROM results r JOIN matches m "
+                               "ON m.id = r.match_id WHERE m.game = ?", (game,)).fetchone()[0]
+
+    def history(self, name):
+        """name's games: {game: (rank, matches, wins, score, other)}."""
+        out = {}
+        for game in sorted(self.games):
+            row = next((r for r in self.board(game) if r[1] == name), None)
+            if row:
+                out[game] = (row[0], row[2], row[3], row[4], row[5])
+        return out
+
     def check(self, name, token):
         """'ok' (registered, the token fits), 'guest' (not registered) or 'taken'."""
         row = self.db.execute("SELECT token_hash FROM players WHERE name = ?", (name,)).fetchone()

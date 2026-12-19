@@ -34,12 +34,16 @@ try {
     $stage = Join-Path ([IO.Path]::GetTempPath()) "relay-push-$PID"
     New-Item -ItemType Directory -Force $stage | Out-Null
     try {
-        Copy-Item protocol.py, relay.py, registry.py, stats.py, games.json, deploy\vm\* $stage
+        Copy-Item protocol.py, relay.py, registry.py, stats.py, web.py, games.json, deploy\vm\* $stage
+        Copy-Item logos\*.png, docs\guide.md, tools\request.py $stage    # (install.sh puts them in folders)
+        New-Item -ItemType Directory -Force (Join-Path $stage "sdk") | Out-Null
+        Copy-Item sdk\relay.inc, sdk\example.s, sdk\example.cfg, sdk\relay.h, sdk\relay.c, sdk\example.c,
+            sdk\relay.bas, sdk\relay.prg (Join-Path $stage "sdk")
         [IO.File]::WriteAllText((Join-Path $stage "VERSION"), "$version`n")
 
         ssh @ssh $target "rm -rf ~/relay-push && mkdir ~/relay-push"
         if ($LASTEXITCODE -ne 0) { throw "ssh to $target failed." }
-        scp @ssh -q (Get-ChildItem $stage).FullName "${target}:relay-push/"
+        scp @ssh -q -r (Get-ChildItem $stage).FullName "${target}:relay-push/"
         if ($LASTEXITCODE -ne 0) { throw "scp to $target failed." }
         ssh @ssh $target "cloud-init status --wait >/dev/null 2>&1; sudo sh ~/relay-push/install.sh && rm -rf ~/relay-push"
         if ($LASTEXITCODE -ne 0) { throw "install.sh failed on $HostName." }

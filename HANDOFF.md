@@ -78,6 +78,35 @@ written, and the deploy notes are in the repo.
   `registry.db` (game requests) and `logs/` in this folder. git ignores
   them. `arena.db` holds real tokens: never commit or publish it.
 
+## The relay manager (2026-12-16, not yet committed)
+
+The user asked for a relay manager that games can include, letting players
+manage their ID: rename, reset history, view the registered games and
+their high-score tables. While it was being built they added a web
+interface doing the same, with login by the player's token.
+
+- **Protocol (still version 4, additions only; no shipped message
+  changed):** `U` GAMES → `V` LIST (games with a leaderboard, 6 a page),
+  `X` RESET → `Z` CLEARED (a name's results removed in one game or all,
+  only with its token; shares REGISTER's one-a-second limit). Both
+  cookie-checked. `docs/guide.md` sections 7 and 14.
+- **C64:** `client/relaymgr.inc` (ca65, `jsr rm::run`, no KERNAL, puts
+  back the VIC/CIA/zero page it uses, reads `VICX.RLY`, reads and writes
+  `VICX.ID`) and `client/relaymgr.s` → `RELAYMGR.PRG`
+  (`python client/build.py`). Tested only in `client/sim6502.py` (test
+  `c64_manager`), **not yet on a real Ultimate.**
+- **Web:** `web.py`, served by the relay with `--web HOST:PORT` (off by
+  default). Login takes the name and token, typed or read from `VICX.ID`
+  in the browser (never uploaded). Sessions are in memory, with a CSRF
+  check value and 5 failed logins a minute per address. After a web
+  rename the player must replace `VICX.ID` (download offered), or the C64
+  plays as a guest. **Not deployed:** it needs an HTTPS proxy, a port
+  forward and ufw first. Those are the user's (deploy/README.md).
+- **Open:** Arena keeps its name in `ARENA.CFG`, not `VICX.ID`, so a name
+  changed in the manager doesn't reach Arena until Arena reads `VICX.ID`
+  as X-Racer does. Including the manager in Arena and X-Racer (a menu
+  entry) is for those repos; ask first.
+
 ## Related work to keep in view
 
 - **Hardening (docs/relay.md 6.11, planned M7):** the address check with a

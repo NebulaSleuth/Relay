@@ -26,7 +26,11 @@ agree the game ends (END) and they go back to a lobby with a new HELLO.
 A player silent for --drop seconds has left. --steps ends every game after
 that many steps (tests; 0: when the round is over). A match whose results
 agreed is recorded in the statistics (--db) for its registered players;
-REGISTER gives a new name its token, QUERY a page of a game's leaderboard.
+REGISTER gives a new name its token, QUERY a page of a game's leaderboard,
+GAMES the games with a leaderboard, RESET removes a name's results (the
+relay manager, client/relaymgr.inc). --web serves the same as web pages
+(web.py): the leaderboards, and for a player logged in with its name and
+token, rename, reset and its VICX.ID.
 A third-party game asks to be registered with REQUEST and is pending until
 the operator approves it (registry.py; the relay reads the registry every
 --refresh seconds): a pending game plays only in GROUP lobbies, unrecorded.
@@ -64,9 +68,10 @@ STATUS_OF = {"approved": P.STATUS_REGISTERED, "pending": P.STATUS_PENDING, "new"
 
 
 class Player:
-    def __init__(self, addr, slot, name, registered=False):
+    def __init__(self, addr, slot, name, registered=False, version=P.VERSION, size=1):
         self.addr, self.slot, self.name, self.registered = addr, slot, name, registered
-        self.input = 0
+        self.version = version         # its HELLO's (START has the input size from 5 on)
+        self.input = bytes(size)       # its latest input (the game's input size)
         self.next = 0                  # first step it does not hold
         self.heard = time.monotonic()
         self.started = False           # its first INPUT came (it has START)
@@ -97,10 +102,10 @@ class Lobby:
     def mask(self):
         return sum(1 << p.slot for p in self.players.values())
 
-    def add(self, addr, name, registered):
+    def add(self, addr, name, registered, version=P.VERSION):
         used = {p.slot for p in self.players.values()}
         slot = min(s for s in range(P.MAX_PLAYERS) if s not in used)
-        p = Player(addr, slot, name, registered)
+        p = Player(addr, slot, name, registered, version, self.cfg.get("input", 1))
         self.players[addr] = p
         if len(self.players) >= self.min_players and self.deadline is None:
             self.counting_from = time.monotonic()
@@ -143,6 +148,8 @@ class Game:
         with the settings of the status it is recorded under."""
         self.server, self.gid, self.game, self.ranked = server, gid, game, ranked
         self.rate, self.delay, self.limit = cfg["rate"], cfg["delay"], server.steps
+        self.size = cfg.get("input", 1)                 # input bytes a player a step
+        self.per_packet = P.rows_per_packet(self.size)
         self.max_steps = int(cfg["max_minutes"] * 60 * cfg["rate"])
         self.seed = seed
         self.players = {p.addr: p for p in players}
@@ -180,7 +187,8 @@ class Game:
         return m
 
     def start_msg(self, p):
-        return P.start(self.seed, self.mask_at_start, self.rate, self.delay, p.slot, self.names)
+        return P.start(self.seed, self.mask_at_start, self.rate, self.delay, p.slot, self.names,
+                       self.size if p.version >= 5 else None)
 
     # --- from the players -----------------------------------------------------
     def on_hello(self, p):
@@ -188,6 +196,8 @@ class Game:
             self.server.send(p, self.start_msg(p))
 
     def on_input(self, p, f):
+        if len(f["input"]) != self.size:            # (not this game's input size)
+            return
         p.started = True
         p.input = f["input"]
         n = P.unwrap(p.next, f["next"])
@@ -266,10 +276,12 @@ class Game:
         for p in self.players.values():
             if p.gone_at is None and now - p.heard > self.server.drop:
                 self.leave(p, "silent")
-        row = [P.ABSENT] * P.MAX_PLAYERS
+        n = self.size
+        row = list(P.absent(n) * P.MAX_PLAYERS)
         for p in self.players.values():
-            if p.gone_at is None:
-                row[p.slot] = p.input & 0x7F if p.input != P.ABSENT else 0
+            if p.gone_at is None:                   # (the first byte's top bit cleared:
+                row[p.slot * n:p.slot * n + n] = p.input            # $FF is ABSENT)
+                row[p.slot * n] &= 0x7F
         self.history.append(tuple(row))
         if self.replay_file:
             self.replay_file.write(bytes(row).hex() + "\n")
@@ -281,7 +293,7 @@ class Game:
                 self.server.send(p, self.start_msg(p))
             first = p.next
             p.behind_max = max(p.behind_max, n - first)
-            rows = self.history[first:first + P.MAX_STEPS_PER_PACKET]
+            rows = self.history[first:first + self.per_packet]
             if rows:
                 self.server.send(p, P.steps(first, rows))
 
@@ -289,10 +301,11 @@ class Game:
         loop = asyncio.get_running_loop()
         m = self.mask_at_start
         self.log("start", seed=f"{self.seed:08X}", players=m, rate=self.rate, delay=self.delay,
-                 names=[n for n in self.names if n])
+                 names=[n for n in self.names if n], **({"input": self.size} if self.size > 1 else {}))
         if self.replay_file:
             self.replay_file.write(json.dumps({"seed": self.seed, "players": m, "rate": self.rate,
-                                               "delay": self.delay, "names": self.names}) + "\n")
+                                               "delay": self.delay, "names": self.names,
+                                               "input": self.size}) + "\n")
         for p in self.players.values():
             self.server.send(p, self.start_msg(p))
         period = 1 / self.rate
@@ -323,7 +336,7 @@ class Game:
                                            for p in self.players.values()):
             for p in self.players.values():
                 if p.gone_at is None and p.next < len(self.history):
-                    self.server.send(p, P.steps(p.next, self.history[p.next:p.next + P.MAX_STEPS_PER_PACKET]))
+                    self.server.send(p, P.steps(p.next, self.history[p.next:p.next + self.per_packet]))
             await asyncio.sleep(period)
         # END over 2 s: a datagram can be lost, and a C64 that misses the only
         # END just stops with no word why (the C64U, 2026-12-07); a second
@@ -380,7 +393,7 @@ class Relay(asyncio.DatagramProtocol):
                        if v is not None}
         self.request_every = request_every
         self.secret = secrets.token_bytes(16)   # the cookies' key (new each start)
-        self.versions = (P.VERSION,) if v4_only else P.VERSIONS
+        self.versions = tuple(v for v in P.VERSIONS if v != P.OLD_VERSION) if v4_only else P.VERSIONS
         self.challenges = 0            # CHALLENGEs sent (tests)
         self.overrides = {k: v for k, v in (("countdown", countdown), ("rate", rate), ("delay", delay))
                           if v is not None}
@@ -483,6 +496,10 @@ class Relay(asyncio.DatagramProtocol):
             self.on_query(addr, f)
         elif t == P.REQUEST:
             self.on_request(addr, f)
+        elif t == P.GAMES:
+            self.on_games(addr, f)
+        elif t == P.RESET:
+            self.on_reset(addr, f)
         elif isinstance(at, Game) and p and p.gone_at is None and not at.done.is_set():
             if t == P.INPUT:
                 at.on_input(p, f)
@@ -510,6 +527,11 @@ class Relay(asyncio.DatagramProtocol):
         if game not in self.catalog and game not in self.pending:
             self.transport.sendto(P.refused(P.REFUSE_GAME), addr)
             return
+        size = self.cfg(game).get("input", 1)
+        if f["size"] != size:                       # (built for another input size; before
+            why = P.REFUSE_INPUT if f["version"] >= 5 else P.REFUSE_VERSION     # 5: 1 byte)
+            self.transport.sendto(P.refused(why), addr)
+            return
         name, group = P.clean_name(f["name"]), P.clean_group(f["group"])
         if name is None or group is None:
             self.transport.sendto(P.refused(P.REFUSE_NAME), addr)
@@ -522,7 +544,7 @@ class Relay(asyncio.DatagramProtocol):
             self.transport.sendto(P.refused(P.REFUSE_TAKEN), addr)
             return
         lobby = self.lobby_for(game, group)
-        p = lobby.add(addr, name, who == "ok")
+        p = lobby.add(addr, name, who == "ok", f["version"])
         self.where[addr] = lobby
         self.log("join", game=game, group=group or "public", slot=p.slot, name=name,
                  guest=who != "ok", addr=f"{addr[0]}:{addr[1]}", players=len(lobby.players), v=f["v"])
@@ -565,6 +587,41 @@ class Relay(asyncio.DatagramProtocol):
         def short(r):
             return None if r is None else (r[0], r[1], r[3], r[4], r[5], r[2])
         self.transport.sendto(P.page(f["page"], total, [short(r) for r in rows], short(own)), addr)
+
+    def game_rows(self):
+        """Every game with a leaderboard, by code: (game, title, score,
+        other, ranked players)."""
+        return [(g, c.get("title", g), c.get("score", "SCORE"), c.get("other", "OTHER"), self.stats.ranked(g))
+                for g, c in sorted(self.catalog.items())]
+
+    def on_games(self, addr, f):
+        """GAMES: a page of the games with a leaderboard (LIST)."""
+        if not self.address_ok(addr, f):
+            return
+        rows = self.game_rows()
+        n = f["page"] * P.LIST_ROWS
+        self.transport.sendto(P.game_list(f["page"], len(rows), rows[n:n + P.LIST_ROWS]), addr)
+
+    def on_reset(self, addr, f):
+        """RESET: a registered name's results removed, in one game or all
+        (CLEARED, smaller than the request). One a second from an address,
+        as REGISTER."""
+        if not self.address_ok(addr, f):
+            return
+        now = time.monotonic()
+        if now - self.last_register.get(addr, -REGISTER_EVERY) < REGISTER_EVERY:
+            return                                  # (the asker repeats it)
+        self.last_register[addr] = now
+        raw = bytes(f["game"])
+        game = None if raw == bytes(P.GAME_LEN) else P.clean_game(raw)
+        if raw != bytes(P.GAME_LEN) and game not in self.catalog:
+            self.transport.sendto(P.cleared(raw, P.CLEARED_NO_GAME), addr)
+            return
+        name = P.clean_name(f["name"])
+        n = self.stats.reset(name, f["token"], game) if name else None
+        self.log("reset", name=name, game=game or "all", removed=n, addr=f"{addr[0]}:{addr[1]}")
+        self.transport.sendto(P.cleared(raw, P.CLEARED_NOT_YOURS) if n is None
+                              else P.cleared(raw, P.CLEARED_OK, n), addr)
 
     def cookie(self, ip, minute=None):
         """The address check's cookie for an IP address: a keyed hash of the
@@ -609,7 +666,7 @@ class Relay(asyncio.DatagramProtocol):
         if now - self.last_request.get(key, -self.request_every) < self.request_every:
             return                                  # (the asker repeats it)
         self.last_request[key] = now
-        if f["version"] != P.VERSION:
+        if f["version"] not in (4, P.VERSION):
             self.transport.sendto(P.refused(P.REFUSE_VERSION), addr)
             return
         game = P.clean_game(f["game"])
@@ -619,7 +676,8 @@ class Relay(asyncio.DatagramProtocol):
         if game in self.own:
             st = "approved"
         else:
-            settings = {"title": f["title"], "players": f["players"], "rate": f["rate"], "delay": f["delay"]}
+            settings = {"title": f["title"], "players": f["players"], "rate": f["rate"], "delay": f["delay"],
+                        "input": f["size"]}
             try:
                 if (self.registry.get(game) is None and not check_settings({**DEFAULTS, **settings})
                         and not self.cookie_ok(ip, f["cookie"])):
@@ -712,7 +770,12 @@ def no_udp_connreset(sock):
         raise OSError(f"WSAIoctl(SIO_UDP_CONNRESET) failed: {ctypes.windll.ws2_32.WSAGetLastError()}")
 
 
-async def serve(host, port, relay=None, until=None, **kw):
+async def serve(host, port, relay=None, until=None, web=None, admin=None, admin_from=None, web_proxy=False,
+                **kw):
+    """The relay on UDP host:port until it stops; web: (host, port) for the
+    web pages too (relay.web_port is the port bound); admin: the admin
+    password's hash file (web.py admin-password), for the admin pages;
+    admin_from: the networks those answer."""
     relay = relay or Relay(**kw)
     loop = asyncio.get_running_loop()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -720,11 +783,19 @@ async def serve(host, port, relay=None, until=None, **kw):
     sock.bind((host, port))
     transport, _ = await loop.create_datagram_endpoint(lambda: relay, sock=sock)
     relay.port = transport.get_extra_info("sockname")[1]
+    pages = None
+    if web:
+        from web import ADMIN_FROM, Web
+        pages = Web(relay, admin=admin, admin_from=admin_from or ADMIN_FROM, proxy=web_proxy)
+        relay.web = pages
+        relay.web_port = await pages.start(*web)
     relay.ready.set()
     try:
         await relay.run(until)
     finally:
         transport.close()
+        if pages:
+            pages.close()
     return relay
 
 
@@ -738,7 +809,7 @@ def main():
                     help="the third-party games: requested, approved, denied (registry.py)")
     ap.add_argument("--refresh", type=float, default=2.0, help="seconds between reads of the registry")
     ap.add_argument("--v4-only", action="store_true",
-                    help="refuse protocol version 3 (no address check): once the games send version 4")
+                    help="refuse protocol version 3 (no address check): once the games send version 4 or 5")
     ap.add_argument("--countdown", type=float, help="every game's countdown, seconds (default: games.json's)")
     ap.add_argument("--rate", type=int, help="every game's steps a second (default: games.json's)")
     ap.add_argument("--delay", type=int, help="every game's input delay, steps (default: games.json's)")
@@ -746,15 +817,30 @@ def main():
     ap.add_argument("--drop", type=float, default=3.0, help="seconds of silence before a player has left")
     ap.add_argument("--seed", type=lambda s: int(s, 0), help="every game's seed (tests)")
     ap.add_argument("--log", default=str(Path(__file__).resolve().parent / "logs"))
+    ap.add_argument("--web", metavar="HOST:PORT", help="also serve the web pages (web.py), e.g. 127.0.0.1:8080 "
+                    "behind an HTTPS proxy")
+    ap.add_argument("--admin", metavar="FILE", help="with --web: the admin pages (/admin), their password's "
+                    "hash in FILE (python web.py admin-password FILE)")
+    ap.add_argument("--admin-from", metavar="NETS", help="the networks the admin pages answer, comma-separated "
+                    "(default: this machine and private networks)")
+    ap.add_argument("--web-proxy", action="store_true", help="the web pages are behind an HTTPS proxy on this "
+                    "machine: take the visitor's address from its X-Forwarded-For, mark cookies Secure")
     a = ap.parse_args()
+    web = None
+    if a.web:
+        h, _, pt = a.web.rpartition(":")
+        if not h or not pt.isdigit():
+            ap.error("--web: HOST:PORT")
+        web = (h, int(pt))
     games = load_games(a.games)
     print(f"relay on UDP {a.host}:{a.port}: games {', '.join(games)}, statistics in {a.db}, "
-          f"registry in {a.registry}, protocol {'4' if a.v4_only else '3 and 4'}")
+          f"registry in {a.registry}, protocol {'4 and 5' if a.v4_only else '3, 4 and 5'}")
     relay = Relay(games=games, db=a.db, registry=a.registry, refresh=a.refresh, countdown=a.countdown,
                   rate=a.rate, delay=a.delay, steps=a.steps, drop=a.drop, seed=a.seed, log_dir=a.log,
                   v4_only=a.v4_only)
     try:
-        asyncio.run(serve(a.host, a.port, relay=relay))
+        asyncio.run(serve(a.host, a.port, relay=relay, web=web, admin=a.admin, admin_from=a.admin_from,
+                          web_proxy=a.web_proxy))
     finally:
         relay.close()
     return 0

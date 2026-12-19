@@ -3,3 +3,5 @@ __pycache__/
 *.db
 .ar-findings.*.jsonl
 .ar-verdict
+client/build/
+sdk/build/

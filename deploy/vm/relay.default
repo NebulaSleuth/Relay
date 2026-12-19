@@ -4,4 +4,15 @@
 #
 # Once Arena and X-Racer ship protocol 4:
 #   RELAY_ARGS="--v4-only"
+#
+# The web pages (web.py: leaderboards, and rename/reset for a logged-in
+# player), on this machine only, for an HTTPS proxy in front of them:
+#   RELAY_ARGS="--web 127.0.0.1:8080"
+#
+# The admin pages (/admin, not linked): set the password with
+# relay-admin-password, then add
+#   --admin /var/lib/relay/admin.pw
+# They answer only this machine and private networks (--admin-from NETS to
+# change that). Behind an HTTPS proxy every request comes from this machine,
+# so block /admin in the proxy or pass the real address.
 RELAY_ARGS=""

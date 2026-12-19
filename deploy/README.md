@@ -78,10 +78,35 @@ NAS, for example) is not set up yet.
 `RELAY_ARGS="--v4-only"` in `/etc/default/relay` and run
 `sudo systemctl restart relay`.
 
+**The web pages, over HTTPS:** https://arena.nebulasleuth.com. Caddy
+(installed with `apt install caddy`; `install.sh` keeps `/etc/caddy/Caddyfile`
+as `deploy/vm/Caddyfile`) takes TCP 80 and 443, gets and renews the Let's
+Encrypt certificate itself, redirects HTTP to HTTPS, refuses `/admin` from
+outside private networks, and passes the rest to the relay on
+`127.0.0.1:8080`. The relay runs with
+`RELAY_ARGS="--web 127.0.0.1:8080 --web-proxy --admin /var/lib/relay/admin.pw"`:
+`--web-proxy` takes the visitor's address from Caddy's `X-Forwarded-For`
+(rate limits, the admin network check) and marks cookies `Secure`. ufw
+allows TCP 80 and 443 from anywhere; the router forwards both to the VM.
+The site also has a games page with each game's logo (the own games' from
+`logos/`, made by `tools/make_logos.py`; approved games' from the registry),
+a *Register a game* form (with a logo), and *Developers*: `docs/guide.md`
+and `request.py`.
+
+**Admin pages:** `/admin` (not linked anywhere): approve, deny or remove
+game registrations and their logos; rename, reset, delete a player or give
+it a new token, and change the admin password. Set the login on the VM with
+`relay-admin-password` (a user name, and the password asked twice; only its
+scrypt hash is kept, in `/var/lib/relay/admin.pw`),
+then add `--admin /var/lib/relay/admin.pw` to `RELAY_ARGS` and restart. The
+pages answer only this machine and private networks (`--admin-from` to
+change it), lock out after 5 wrong passwords a minute (20 an hour in all),
+and log every login and action. Caddy refuses `/admin` from outside too.
+
 ## Outside the VM (done by hand)
 
-- **Router:** forward UDP 6465 to 192.168.1.200. Don't forward any other
-  port, SSH included.
+- **Router:** forward UDP 6465, and TCP 80 and 443 (the web pages), to
+  192.168.1.200. Don't forward any other port, SSH included.
 - **DNS:** `arena.nebulasleuth.com` is a CNAME for the Dyn host name, which
   follows the home address.
 - **Check from outside the LAN:** run `python fakeplayer.py --relay

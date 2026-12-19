@@ -20,5 +20,16 @@
     "score": "POINTS",
     "other": "PODIUMS",
     "rank": ["score", "wins", "-matches"]
+  },
+  "DUME": {
+    "title": "Dume",
+    "players": [2, 4],
+    "rate": 15,
+    "delay": 2,
+    "countdown": 20,
+    "max_minutes": 60,
+    "score": "KILLS",
+    "other": "DEATHS",
+    "rank": ["wins", "score", "-other"]
   }
 }

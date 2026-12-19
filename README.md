@@ -23,13 +23,19 @@ UDP through the Ultimate's command interface.
   guests.
 - **Several games.** `games.json` registers the games the relay hosts by a
   4-character code: players, step rate, input delay, countdown, longest
-  match, the names of its two result counts and how its leaderboard ranks.
+  match, the names of its two result counts, how its leaderboard ranks,
+  and its input size (1, 2 or 4 bytes a player a step; 1 if not given).
   Lobbies are per game, so games never meet. Any game that plays in
-  lockstep with one input byte per player per step can be added there.
+  lockstep with such an input can be added there.
 - **Registration of other games.** A third-party game asks with a REQUEST
   datagram and is pending: it may play in private groups, unrecorded,
   until the operator approves it with `registry.py`. Then it has quick
   match, statistics and a leaderboard like the games in `games.json`.
+- **The relay manager.** Players manage their name: rename it, reset their
+  history (one game or all), and look through the games and their
+  leaderboards, on the C64 (`client/relaymgr.inc`, a screen any game can
+  include, or `RELAYMGR.PRG` on its own) or in a browser (`--web`), where
+  they log in with their name and token or their `VICX.ID`.
 
 Games that use it:
 
@@ -58,8 +64,12 @@ relay in [deploy/README.md](deploy/README.md).
 | `fakeplayer.py` | a fake C64 player speaking the same protocol, for tests |
 | `test_relay.py` | the tests |
 | `tools/request.py` | asks the relay to register a game, from a PC (for other games' developers; standalone) |
-| `docs/guide.md` | the public guide for other games' developers |
-| `deploy/` | the live relay's VM, service and push script |
+| `web.py` | the web pages (`--web`): leaderboards, and for a logged-in player rename, reset and `VICX.ID` |
+| `client/` | the relay manager for the C64: `relaymgr.inc`, `RELAYMGR.PRG`, and a 6502 simulator for its test |
+| `docs/guide.md` | the public guide for other games' developers (also the web pages' Developers page) |
+| `logos/` | the web pages' logos: the site's, and the own games' (`tools/make_logos.py` makes them) |
+| `sdk/` | for other games: `relay.inc` (ca65) with DOTS, a whole lockstep game (`example.s`); `relay.h`/`relay.c` (cc65) with `example.c`; `relay.bas`/`relay.prg` (BASIC). Also on the web pages' Developers page |
+| `deploy/` | the live relay's VM, service, HTTPS (Caddy) and push script |
 
 ## Running it
 
@@ -68,8 +78,10 @@ Python 3, standard library only (tested with Python 3.13).
     python relay.py                  # UDP port 6465, games.json, arena.db, logs/
 
 Protocol version 4 checks each sender's address with a cookie before it
-answers (docs/relay.md 6.13). Version 3, which Arena and X-Racer still
-send, is served unchecked until `--v4-only` is given.
+answers (docs/relay.md 6.13). Version 5 adds a game's input size (1, 2 or 4
+bytes; docs/guide.md); version 4 clients are still served for 1-byte games.
+Version 3, which Arena and X-Racer still send, is served unchecked until
+`--v4-only` is given.
 
 Options: `--host`, `--port`, `--games FILE`, `--db FILE` (default
 `arena.db` beside the relay), `--registry FILE` (default `registry.db`
@@ -77,7 +89,9 @@ beside the relay), `--refresh S` (how often the relay reads the
 registry), `--log DIR` (default `logs/` beside the
 relay), `--drop S` (seconds of silence before a player has left), and for
 testing `--countdown S`, `--rate HZ`, `--delay STEPS`, `--steps N`,
-`--seed N`. See `python relay.py --help`.
+`--seed N`, and `--web HOST:PORT` for the web pages (put them behind
+HTTPS before they face the internet: the token is the login). See
+`python relay.py --help`.
 
 The statistics from the command line:
 
@@ -104,7 +118,9 @@ They run the relay and fake players over UDP on this machine, with packet
 loss and jitter, and check that every player applied exactly the relay's
 steps, desyncs and leaves are found, lobbies, groups, results, statistics,
 names, renames, game registration, the address check and
-`tools/request.py` work. About 3 minutes; 28 tests.
+`tools/request.py` work, and the relay manager on the C64 (built with
+ca65 and run in `client/sim6502.py`; skipped without ca65) and on the web.
+About 3 minutes; 31 tests.
 
 ## License
 

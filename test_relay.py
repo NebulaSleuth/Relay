@@ -30,6 +30,7 @@ from stats import load_games
 
 VERBOSE = "-v" in sys.argv
 RATE = 200
+OWN = set(load_games())         # games.json's codes
 
 
 async def session(specs, countdown=0.3, steps=0, drop=0.5, seed=0x1234ABCD, games=None, before=None,
@@ -121,7 +122,7 @@ async def t_four_lossy():
 
 async def t_desync_found():
     relay, ps = await session([{"loss": 0.05}, {"loss": 0.05, "corrupt_at": 300}, {"loss": 0.05}],
-                              steps=600, countdown=0.5)
+                              steps=600, countdown=1.5)    # (lossy joins: a CHALLENGE, then the HELLO)
     if one_game(relay):
         return one_game(relay)
     g = relay.games[0]
@@ -139,7 +140,7 @@ async def t_desync_found():
 
 async def t_leave():
     relay, ps = await session([{"loss": 0.05}, {"loss": 0.05}, {"loss": 0.05, "leave_at": 300}],
-                              steps=800, countdown=0.5)
+                              steps=800, countdown=1.5)    # (lossy joins: a CHALLENGE, then the HELLO)
     if one_game(relay):
         return one_game(relay)
     g = relay.games[0]
@@ -491,7 +492,7 @@ async def t_request():
     if s and s[1]["title"] != "Test One":
         out.append(f"a second REQUEST changed the pending settings: {s[1]}")
     out += [f"answer of {b} bytes to a request of {a}" for a, b in relay.sizes if b >= a]
-    if set(relay.catalog) != {"ARNA", "RACR", "TST7"}:
+    if set(relay.catalog) != {*OWN, "TST7"}:
         out.append(f"catalog {sorted(relay.catalog)}")
     return out
 
@@ -791,7 +792,7 @@ async def t_registry_broken():
         out.append("no registry error was seen")
     if relay.during != (None, None):
         out.append(f"a REQUEST while broken: {relay.during}")
-    if relay.catalog_during != ["ARNA", "RACR"]:
+    if relay.catalog_during != sorted(OWN):
         out.append(f"games while broken {relay.catalog_during}")
     if status(relay.after_req) != P.STATUS_PENDING:
         out.append(f"a REQUEST afterwards: {relay.after_req}")
@@ -868,7 +869,7 @@ async def t_approve():
                 out.append(f"HELLO for a denied game: {t2} {f2}")
             if t3 != P.STATUS or f3["status"] != P.STATUS_PENDING:
                 out.append(f"REQUEST for a removed code: {t3} {f3}")
-            if cat != ["ARNA", "GOOD", "NEWG", "RACR"]:
+            if cat != sorted({*OWN, "GOOD", "NEWG"}):
                 out.append(f"games {cat}")
             g = relay.catalog.get("GOOD", {})
             if (g.get("score"), g.get("rank"), g.get("countdown")) != ("POINTS", ["score", "-other"], 5):
@@ -887,6 +888,128 @@ async def t_approve():
             relay.close()                           # (so the folder can go)
 
 
+WIDE = {"title": "Wide", "players": [2, 4], "rate": 50, "delay": 1, "countdown": 1, "max_minutes": 5,
+        "score": "X", "other": "Y", "rank": ["wins"]}
+
+
+async def t_input_size():
+    """Protocol 5: a game with 4-byte input plays in lockstep through loss
+    (every player's rows the relay's, 16 bytes each, at most 15 rows a STEPS
+    and every STEPS within 250 bytes); a player who leaves is $FF 00 00 00
+    from that step on; every first byte has its top bit clear and the other
+    bytes arrive as sent; START tells the size. A HELLO for another size is
+    REFUSED 8, a version 4 HELLO for it REFUSED 2; version 4 and 5 players
+    still meet in a 1-byte game, and the version 4 one gets START without
+    the size."""
+    games = {**load_games(), "WIDE": {**WIDE, "input": 4}}
+    sizes = []
+
+    async def before(relay, specs):
+        port = relay.port
+        send = relay.send
+
+        def watch(p, msg):                          # every STEPS the relay sends
+            if msg[:1] == P.STEPS:
+                sizes.append((len(msg), msg[3], msg[4]))
+            return send(p, msg)
+        relay.send = watch
+        want = (P.WELCOME, P.REFUSED)
+        relay.tries = {
+            "size 1": await ask("127.0.0.1", port, P.hello("ONE", game="WIDE", size=1), want),
+            "size 2": await ask("127.0.0.1", port, P.hello("TWO", game="WIDE", size=2), want),
+            "v4": await ask("127.0.0.1", port, P.hello("FOUR", game="WIDE", version=4), want),
+            "arena 4": await ask("127.0.0.1", port, P.hello("ARN", group="XX", size=4), want),
+        }
+    relay, ps = await session([{"game": "WIDE", "size": 4, "loss": 0.1, "jitter": 0.02},
+                               {"game": "WIDE", "size": 4, "loss": 0.1, "jitter": 0.02},
+                               {"game": "WIDE", "size": 4, "leave_at": 200}],
+                              steps=600, countdown=1.5, games=games, before=before)
+    want = {"size 1": (P.REFUSED, {"reason": P.REFUSE_INPUT}), "size 2": (P.REFUSED, {"reason": P.REFUSE_INPUT}),
+            "v4": (P.REFUSED, {"reason": P.REFUSE_VERSION}), "arena 4": (P.REFUSED, {"reason": P.REFUSE_INPUT})}
+    out = [f"HELLO {k}: {relay.tries[k]}, expected {v}" for k, v in want.items() if relay.tries[k] != v]
+    games_ = [g for g in relay.games if g.game == "WIDE"]
+    if len(games_) != 1:
+        return out + [f"{len(games_)} WIDE games"]
+    g = games_[0]
+    out += same_game(g, ps, skip={2}) + no_desyncs(g)
+    if any(len(row) != 16 for row in g.history):
+        out.append(f"rows of {set(len(row) for row in g.history)} bytes")
+    s = ps[2].matches[0]["slot"] if ps[2].matches else ps[2].slot
+    gone = [bytes(row[4 * s:4 * s + 4]) == bytes([P.ABSENT, 0, 0, 0]) for row in g.history]
+    if True not in gone or not all(gone[gone.index(True):]):
+        out.append(f"slot {s} (P2) is not $FF 00 00 00 from its leave on")
+    for i in range(3):
+        if i != s and any(row[4 * i] & 0x80 for row in g.history):
+            out.append(f"slot {i}: a first byte with its top bit set")
+    if not any(any(row[4 * i + 1:4 * i + 4]) for row in g.history for i in range(4) if i != s):
+        out.append("the 2nd-4th bytes never arrived")
+    if any(p.sim is None or p.sim.size != 4 for p in ps[:2]):
+        out.append("START did not give the input size")
+    if not sizes or max(n for n, _, _ in sizes) > P.PACKET_MAX or max(c for _, c, _ in sizes) > 15 \
+            or {w for _, _, w in sizes} != {16}:
+        out.append(f"STEPS: largest {max(sizes) if sizes else None}, rows {sorted({c for _, c, _ in sizes})[-3:]}, "
+                   f"widths {sorted({w for _, _, w in sizes})}")
+    if max(c for _, c, _ in sizes) < 15:
+        out.append("no STEPS of 15 rows: the loss never made a player catch up")
+
+    # a 1-byte game: version 4 and 5 meet; START with the size only for 5
+    relay, ps = await session([{"version": 4}, {"version": 5}], steps=200, countdown=0.3)
+    out += one_game(relay) or same_game(relay.games[0], ps) + no_desyncs(relay.games[0])
+    g = relay.games[0] if relay.games else None
+    if g:
+        lens = {p.version: len(g.start_msg(p)) for p in g.players.values()}
+        if lens != {4: 41, 5: 42}:
+            out.append(f"START lengths by version {lens}, expected 41 (4) and 42 (5)")
+    return out
+
+
+async def t_input_request():
+    """The input setting: 1, 2 or 4 (check_settings); a version 5 REQUEST
+    stores its size, a version 4 one 1 byte, a size of 3 is a bad request;
+    registry.py takes --input; an approved 2-byte game plays with 2-byte
+    rows; the admin page keeps the size it shows."""
+    import registry as R
+    out = [f"check_settings {v!r}: {R.check_settings({**WIDE, 'input': v})!r}"
+           for v in (1, 2, 4) if R.check_settings({**WIDE, "input": v})]
+    out += [f"check_settings accepts input {v!r}" for v in (0, 3, 8, True, "2")
+            if not R.check_settings({**WIDE, "input": v})]
+
+    async def before(relay, specs):
+        port = relay.port
+        relay.tries = {
+            "four": await request("127.0.0.1", port, "REQ4", "Four", (2, 4), 25, 2, size=4),
+            "v4": await request("127.0.0.1", port, "REQV", "Old", (2, 4), 25, 2, version=4),
+            "three": await request("127.0.0.1", port, "REQ3", "Three", (2, 4), 25, 2, size=3),
+        }
+        relay.registry.decide("REQ4", "approved", {"input": 2})
+        relay.read_registry()
+    relay, ps = await session([{"game": "REQ4", "size": 2}, {"game": "REQ4", "size": 2}],
+                              steps=200, before=before, max_pending=5)
+    t = relay.tries
+    if t["four"][0] != P.STATUS or t["v4"][0] != P.STATUS or t["three"] != (P.STATUS, {
+            "game": "REQ3", "status": P.STATUS_BAD}):
+        out.append(f"requests: {t}")
+    got = {c: (relay.registry.get(c) or (None, {}))[1].get("input") for c in ("REQ4", "REQV", "REQ3")}
+    if got != {"REQ4": 2, "REQV": 1, "REQ3": None}:
+        out.append(f"input in the registry {got}, expected REQ4 2 (approved so), REQV 1, REQ3 none")
+    out += one_game(relay)
+    if relay.games:
+        out += same_game(relay.games[0], ps)
+        if any(len(row) != 8 for row in relay.games[0].history):
+            out.append("REQ4's rows are not 8 bytes")
+    with tempfile.TemporaryDirectory() as tmp:
+        db = str(Path(tmp) / "r.db")
+        run = [sys.executable, str(Path(__file__).resolve().parent / "registry.py"), "--db", db]
+        a = subprocess.run(run + ["add", "CLIX", "--title", "Cli", "--players", "2", "4", "--rate", "25",
+                                  "--delay", "2", "--input", "4"], capture_output=True, text=True)
+        b = subprocess.run(run + ["add", "CLIY", "--title", "Cli", "--players", "2", "4", "--rate", "25",
+                                  "--delay", "2", "--input", "3"], capture_output=True, text=True)
+        lst = subprocess.run(run + ["list"], capture_output=True, text=True).stdout
+        if a.returncode or b.returncode == 0 or "input 4" not in lst:
+            out.append(f"registry.py --input: {a.returncode} {b.returncode} {lst!r} {a.stderr!r}")
+    return out
+
+
 async def t_request_tool():
     """tools/request.py, the developers' script: its REQUEST is
     protocol.py's, byte for byte; against a running relay it gets past the
@@ -897,8 +1020,8 @@ async def t_request_tool():
     import request as tool
     out = []
     cookie = bytes(range(1, 9))
-    for args in (("TOOL", "Tool Test", (2, 4), 25, 2, cookie), ("AB12", "x" * 20, (2, 2), 50, 0, bytes(8))):
-        mine, theirs = tool.request_msg(*args), P.request(*args[:5], cookie=args[5])
+    for args in (("TOOL", "Tool Test", (2, 4), 25, 2, 1, cookie), ("AB12", "x" * 20, (2, 2), 50, 0, 4, bytes(8))):
+        mine, theirs = tool.request_msg(*args), P.request(*args[:5], cookie=args[6], size=args[5])
         if mine != theirs:
             out.append(f"request.py's REQUEST {mine.hex()} is not protocol.py's {theirs.hex()}")
 
@@ -932,11 +1055,783 @@ async def t_request_tool():
     return out
 
 
+def rec(relay, game, *names, score=1):
+    """A recorded match of game for these registered names (the first wins)."""
+    relay.stats.record(game, "", 100, 25, [{"name": n, "slot": i, "score": score, "other": 0, "win": i == 0,
+                                            "steps": 100, "registered": True} for i, n in enumerate(names)])
+
+
+async def t_manager():
+    """The relay manager's messages: GAMES pages the games with a
+    leaderboard (LIST, 6 a page, ranked players counted); RESET removes a
+    name's results in one game or all (CLEARED with the count; a repeat 0),
+    only with the name's token (else status 1, nothing removed), an unknown
+    game status 2; both are address-checked (a bare one gets CHALLENGE)."""
+    games = load_games()
+    for i in range(6):                                  # (8 games: two LIST pages)
+        games[f"G{i:03d}"] = dict(games["ARNA"], title=f"Game {i}")
+    async def before(relay, specs):
+        port = relay.port
+        ace, bob = await register("127.0.0.1", port, "ACE"), await register("127.0.0.1", port, "BOB")
+        rec(relay, "ARNA", "ACE", "BOB")
+        rec(relay, "ARNA", "ACE", "BOB")
+        rec(relay, "RACR", "ACE")
+        def q(msg, want):
+            return ask("127.0.0.1", port, msg, want)
+        r = {"bare": await ask("127.0.0.1", port, P.games(0), (P.LIST, P.CHALLENGE)),
+             "bare_reset": await ask("127.0.0.1", port, P.reset("", "ACE", ace), (P.CLEARED, P.CHALLENGE)),
+             "p0": await q(P.games(0), (P.LIST,)), "p1": await q(P.games(1), (P.LIST,)),
+             "p2": await q(P.games(2), (P.LIST,))}
+        r["wrong"] = await q(P.reset("ARNA", "ACE", bob), (P.CLEARED,))
+        await asyncio.sleep(1.05)                       # (one RESET a second from an address)
+        r["nogame"] = await q(P.reset("ZZZZ", "ACE", ace), (P.CLEARED,))
+        await asyncio.sleep(1.05)
+        r["one"] = await q(P.reset("ARNA", "ACE", ace), (P.CLEARED,))
+        r["board_after"] = [x[1] for x in relay.stats.board("ARNA")]
+        r["racr_after"] = [x[1] for x in relay.stats.board("RACR")]
+        await asyncio.sleep(1.05)
+        r["again"] = await q(P.reset("ARNA", "ACE", ace), (P.CLEARED,))
+        await asyncio.sleep(1.05)
+        r["all"] = await q(P.reset("", "ACE", ace), (P.CLEARED,))
+        r["racr_all"] = [x[1] for x in relay.stats.board("RACR")]
+        r["sizes"] = (len(P.games(0)), len(P.reset("", "A", b"")))
+        relay.tries = r
+    relay, ps = await session([], before=before, games=games)
+    r, out = relay.tries, []
+    for k in ("bare", "bare_reset"):
+        if r[k][0] != P.CHALLENGE:
+            out.append(f"{k}: {r[k]}, expected CHALLENGE")
+    if min(r["sizes"]) <= len(P.challenge(bytes(8))):
+        out.append(f"CHALLENGE is not smaller than GAMES and RESET {r['sizes']}")
+    p0, p1, p2 = (r[k][1] or {} for k in ("p0", "p1", "p2"))
+    n = len(OWN) + 6                                    # (games.json's and the 6 added)
+    if p0.get("total") != n or len(p0.get("rows", [])) != 6 or len(p1.get("rows", [])) != n - 6 \
+            or p2.get("rows"):
+        out.append(f"LIST pages: {p0} {p1} {p2}")
+    else:
+        arna = p0["rows"][0]
+        if arna != ("ARNA", "Arena", "KILLS", "DEATHS", 2):
+            out.append(f"ARNA's row {arna}")
+        if len(P.game_list(0, 8, [arna] * P.LIST_ROWS)) > 240:
+            out.append("a full LIST is too big for the C64's buffer")
+    if (r["wrong"][1] or {}).get("status") != P.CLEARED_NOT_YOURS:
+        out.append(f"another's token: {r['wrong']}")
+    if (r["nogame"][1] or {}).get("status") != P.CLEARED_NO_GAME:
+        out.append(f"an unknown game: {r['nogame']}")
+    if (r["one"][1] or {}) != {"game": "ARNA", "status": 0, "count": 2}:
+        out.append(f"reset ARNA: {r['one']}")
+    if r["board_after"] != ["BOB"] or r["racr_after"] != ["ACE"]:
+        out.append(f"after the ARNA reset: ARNA {r['board_after']}, RACR {r['racr_after']}")
+    if (r["again"][1] or {}).get("count") != 0:
+        out.append(f"a repeat: {r['again']}")
+    if (r["all"][1] or {}) != {"game": "", "status": 0, "count": 1} or r["racr_all"]:
+        out.append(f"reset every game: {r['all']}, RACR {r['racr_all']}")
+    return out
+
+
+def http(port, method, path, form=None, cookie=None):
+    """(status, headers, body) of one request to the web pages."""
+    import http.client
+    import urllib.parse
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    body = urllib.parse.urlencode(form).encode() if form is not None else None
+    hdr = {"Content-Type": "application/x-www-form-urlencoded"} if body is not None else {}
+    if cookie:
+        hdr["Cookie"] = cookie
+    c.request(method, path, body, hdr)
+    r = c.getresponse()
+    out = (r.status, {k.lower(): v for k, v in r.getheaders()}, r.read())
+    c.close()
+    return out
+
+
+async def t_web():
+    """The web pages: the games and a leaderboard for anyone; a login with
+    a wrong token refused, five failures a minute then no more tries; with
+    the token, the player's history; a form without the session's check
+    refused; reset one game; rename (the results go along); VICX.ID for the
+    new name; logout ends the session."""
+    relay = Relay(countdown=0.3, rate=RATE, quiet=not VERBOSE, request_every=0)
+    server = asyncio.create_task(serve("127.0.0.1", 0, relay=relay, web=("127.0.0.1", 0)))
+    await relay.ready.wait()
+    tok = relay.stats.register("ACE")
+    relay.stats.register("BOB")
+    rec(relay, "ARNA", "ACE", "BOB")
+    rec(relay, "RACR", "ACE")
+    port, out = relay.web_port, []
+    loop = asyncio.get_running_loop()
+
+    def on_loop(f, *args):                          # (the database belongs to the relay's thread)
+        async def call():
+            return f(*args)
+        return asyncio.run_coroutine_threadsafe(call(), loop).result(5)
+
+    def names(game):
+        return [x[1] for x in on_loop(relay.stats.board, game)]
+
+    def run():
+        import re
+        st, _, body = http(port, "GET", "/")
+        if st != 200 or b"Arena" not in body or b"X-Racer" not in body:
+            out.append(f"games page {st}")
+        st, _, body = http(port, "GET", "/board?game=ARNA")
+        if st != 200 or b"ACE" not in body or b"BOB" not in body:
+            out.append(f"board {st}")
+        if http(port, "GET", "/board?game=NOPE")[0] != 404:
+            out.append("an unknown game's board")
+        st, _, body = http(port, "POST", "/login", {"name": "ACE", "token": "00" * 8})
+        if b"don&#x27;t match" not in body:
+            out.append(f"a wrong token: {st} {body[:200]!r}")
+        st, hd, _ = http(port, "POST", "/login", {"name": "ace", "token": tok.hex()})
+        ck = hd.get("set-cookie", "").split(";")[0]
+        if st != 303 or not ck.startswith("relay_session=") or "HttpOnly" not in hd.get("set-cookie", ""):
+            out.append(f"login: {st} {hd}")
+            return
+        st, _, body = http(port, "GET", "/me", cookie=ck)
+        check = re.search(rb"name=check value='([^']+)'", body)
+        if st != 200 or not check or b"X-Racer" not in body:
+            out.append(f"me: {st}")
+            return
+        check = check.group(1).decode()
+        if http(port, "POST", "/reset", {"game": "ARNA"}, ck)[0] != 403:
+            out.append("a form without the check was served")
+        if http(port, "POST", "/reset", {"game": "ARNA", "check": check})[0] != 403:
+            out.append("a form without the session was served")
+        if names("ARNA") != ["ACE", "BOB"]:
+            out.append("a refused form changed the board")
+        st, hd, _ = http(port, "POST", "/reset", {"game": "ARNA", "check": check}, ck)
+        if st != 303 or "n=1" not in hd.get("location", ""):
+            out.append(f"reset: {st} {hd.get('location')}")
+        if names("ARNA") != ["BOB"]:
+            out.append(f"after the reset: {names('ARNA')}")
+        st, hd, _ = http(port, "POST", "/rename", {"name": "BOB", "check": check}, ck)
+        if "m=taken" not in hd.get("location", ""):
+            out.append(f"rename to a taken name: {hd.get('location')}")
+        st, hd, _ = http(port, "POST", "/rename", {"name": "CAT", "check": check}, ck)
+        if "m=renamed" not in hd.get("location", "") or on_loop(relay.stats.check, "CAT", tok) != "ok":
+            out.append(f"rename: {hd.get('location')}")
+        if names("RACR") != ["CAT"]:
+            out.append("the RACR result did not go with the name")
+        st, hd, body = http(port, "GET", "/vicx.id", cookie=ck)
+        if body != P.pad("CAT", 8) + tok or "VICX.ID" not in hd.get("content-disposition", ""):
+            out.append(f"VICX.ID: {body!r}")
+        http(port, "POST", "/logout", {"check": check}, ck)
+        if http(port, "GET", "/me", cookie=ck)[0] != 303:
+            out.append("the session lived on after logout")
+        for _ in range(5):
+            http(port, "POST", "/login", {"name": "CAT", "token": "11" * 8})
+        st, _, body = http(port, "POST", "/login", {"name": "CAT", "token": tok.hex()})
+        if b"Too many" not in body:
+            out.append("no limit on failed logins")
+
+    try:
+        await asyncio.to_thread(run)
+    finally:
+        relay.stop.set()
+        await asyncio.wait_for(server, 15)
+        relay.close()
+    return out
+
+
+def http_multipart(port, path, fields, files, cookie=None):
+    """POST multipart/form-data: (status, headers, body)."""
+    import http.client
+    b = "----relaytest" + "7" * 10
+    parts = []
+    for k, v in fields.items():
+        parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    for k, (fname, data) in files.items():
+        parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="{fname}"\r\n'
+                     f"Content-Type: image/png\r\n\r\n".encode() + data + b"\r\n")
+    body = b"".join(parts) + f"--{b}--\r\n".encode()
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    hdr = {"Content-Type": f"multipart/form-data; boundary={b}"}
+    if cookie:
+        hdr["Cookie"] = cookie
+    c.request("POST", path, body, hdr)
+    r = c.getresponse()
+    out = (r.status, {k.lower(): v for k, v in r.getheaders()}, r.read())
+    c.close()
+    return out
+
+
+async def t_site():
+    """The site: the games page shows the own games' logos; /logo serves
+    them as PNG; the Developers page renders the guide (every contents link
+    has its heading) and request.py downloads; the registration form needs
+    its own check value, stores a new code as pending with its logo and
+    contact, refuses a bad logo and bad settings, reports a known code
+    without changing it, and limits forms from one address; an approved
+    game's logo is served, a pending one's is not."""
+    import re
+    relay = Relay(countdown=0.3, rate=RATE, quiet=not VERBOSE, request_every=0)
+    server = asyncio.create_task(serve("127.0.0.1", 0, relay=relay, web=("127.0.0.1", 0)))
+    await relay.ready.wait()
+    port, out, loop = relay.web_port, [], asyncio.get_running_loop()
+    here = Path(__file__).resolve().parent
+    png = (here / "logos" / "ARNA.png").read_bytes()
+
+    def on_loop(f, *args):
+        async def call():
+            return f(*args)
+        return asyncio.run_coroutine_threadsafe(call(), loop).result(5)
+
+    def run():
+        st, _, body = http(port, "GET", "/")
+        if st != 200 or any(f"/logo?game={g}".encode() not in body for g in OWN):
+            out.append(f"games page: {st}")
+        st, hd, body = http(port, "GET", "/logo?game=RACR")
+        if st != 200 or hd.get("content-type") != "image/png" or not body.startswith(b"\x89PNG"):
+            out.append(f"RACR logo: {st} {hd.get('content-type')}")
+        if http(port, "GET", "/relay.png")[0] != 200:
+            out.append("the site's logo")
+        st, hd, body = http(port, "GET", "/docs")
+        anchors = set(re.findall(rb"id='([^']+)'", body))
+        links = set(re.findall(rb"href='#([^']+)'", body))
+        if st != 200 or not links or links - anchors:
+            out.append(f"docs: {st}, links without a heading {sorted(links - anchors)[:5]}")
+        if b"**" in body or b"](#" in body:
+            out.append("docs: Markdown left in the page")
+        st, hd, body = http(port, "GET", "/docs/request.py")
+        if st != 200 or b"def request_msg" not in body:
+            out.append(f"request.py download: {st}")
+        if "img-src 'self'" not in hd.get("content-security-policy", ""):
+            out.append("CSP without img-src")
+        st, _, body = http(port, "GET", "/docs/sdk/relay.inc")
+        if st != 200 or b".scope relay" not in body:
+            out.append(f"relay.inc download: {st}")
+        for bad in ("/docs/sdk/../web.py", "/docs/sdk/%2e%2e/web.py", "/docs/sdk/build.py", "/docs/sdk/"):
+            if http(port, "GET", bad)[0] != 404:
+                out.append(f"{bad} served")
+        st, hd, body = http(port, "GET", "/register")
+        ck = hd.get("set-cookie", "").split(";")[0]
+        tok = re.search(rb"name=form value='([^']+)'", body)
+        if st != 200 or not ck.startswith("relay_form=") or not tok:
+            out.append(f"register page: {st} {hd.get('set-cookie')}")
+            return
+        tok = tok.group(1).decode()
+        good = {"form": tok, "code": "logo", "title": "Logo Game", "min": "2", "max": "4", "rate": "25",
+                "delay": "2", "input": "2", "contact": "forum: tester"}
+        st, _, body = http_multipart(port, "/register", good, {"logo": ("l.png", png)})
+        if st != 403:
+            out.append(f"a form without its cookie: {st}")
+        st, _, body = http_multipart(port, "/register", {**good, "form": "x" * 32}, {"logo": ("l.png", png)}, ck)
+        if st != 403:
+            out.append(f"a form with another check value: {st}")
+        st, _, body = http_multipart(port, "/register", good, {"logo": ("l.png", png)}, ck)
+        if b"registered as pending" not in body:
+            out.append(f"register: {st} {body[-300:]!r}")
+        s = on_loop(relay.registry.get, "LOGO")
+        if not s or s[0] != "pending" or on_loop(relay.registry.logo, "LOGO") != png \
+                or on_loop(relay.registry.contact, "LOGO") != "forum: tester" or "LOGO" not in relay.pending \
+                or s[1].get("input") != 2:
+            out.append(f"LOGO in the registry: {s}")
+        if http(port, "GET", "/logo?game=LOGO")[0] != 404:
+            out.append("a pending game's logo is served")
+        st, _, body = http_multipart(port, "/register", {**good, "title": "Other"}, {}, ck)
+        if b"awaits approval" not in body or on_loop(relay.registry.get, "LOGO")[1]["title"] != "Logo Game":
+            out.append(f"a second request changed LOGO: {body[-200:]!r}")
+        st, _, body = http_multipart(port, "/register", {**good, "code": "BADL"}, {"logo": ("l.png", png[:-5])},
+                                     ck)
+        if b"Logo:" not in body or on_loop(relay.registry.get, "BADL"):
+            out.append(f"a cut PNG: {body[-200:]!r}")
+        for _ in range(3):
+            st, _, body = http_multipart(port, "/register", {**good, "code": "MANY", "min": "1"}, {}, ck)
+        if b"Too many" not in body:
+            out.append(f"no limit on registration forms: {body[-200:]!r}")
+        on_loop(relay.registry.decide, "LOGO", "approved")
+        on_loop(relay.read_registry)
+        st, hd, body = http(port, "GET", "/logo?game=LOGO")
+        if st != 200 or body != png:
+            out.append(f"the approved game's logo: {st}")
+        if b"/logo?game=LOGO" not in http(port, "GET", "/")[2]:
+            out.append("the approved game's card has no logo")
+
+    try:
+        await asyncio.to_thread(run)
+    finally:
+        relay.stop.set()
+        await asyncio.wait_for(server, 15)
+        relay.close()
+    return out
+
+
+async def t_admin():
+    """The admin pages: none without a password file, and none from a
+    network outside admin_from (404 both); a wrong password refused, five a
+    minute from one address then no more tries; with the password: approve
+    a pending game (with changed settings), set and clear its logo, deny,
+    remove; rename, reset, new token and delete a player; forms without the
+    admin check value refused; logout ends it."""
+    import re
+    import web as W
+    with tempfile.TemporaryDirectory() as tmp:
+        pwfile = Path(tmp) / "admin.pw"
+        pw = "test-admin-" + "x" * 8
+        W.write_credentials(pwfile, "boss", pw)
+        out = []
+        for admin, frm in ((None, None), (str(pwfile), "10.9.9.0/24")):
+            relay = Relay(quiet=True, request_every=0)
+            server = asyncio.create_task(serve("127.0.0.1", 0, relay=relay, web=("127.0.0.1", 0), admin=admin,
+                                               admin_from=frm))
+            await relay.ready.wait()
+            st = (await asyncio.to_thread(http, relay.web_port, "GET", "/admin"))[0]
+            if st != 404:
+                out.append(f"admin pages with admin={admin} from={frm}: {st}")
+            relay.stop.set()
+            await asyncio.wait_for(server, 15)
+            relay.close()
+        relay = Relay(quiet=True, request_every=0)
+        server = asyncio.create_task(serve("127.0.0.1", 0, relay=relay, web=("127.0.0.1", 0), admin=str(pwfile)))
+        await relay.ready.wait()
+        port, loop = relay.web_port, asyncio.get_running_loop()
+        relay.registry.request("PEND", {"title": "Pending", "players": [2, 4], "rate": 25, "delay": 2}, "udp x")
+        relay.read_registry()
+        tok_a = relay.stats.register("ANN")
+        relay.stats.register("BEN")
+        rec(relay, "ARNA", "ANN", "BEN")
+        png = (Path(__file__).resolve().parent / "logos" / "RACR.png").read_bytes()
+
+        def on_loop(f, *args):
+            async def call():
+                return f(*args)
+            return asyncio.run_coroutine_threadsafe(call(), loop).result(5)
+
+        def run():
+            if b"Wrong user name" not in http(port, "POST", "/admin/login", {"user": "boss", "password": "nope"})[2]:
+                out.append("a wrong password")
+            if b"Wrong user name" not in http(port, "POST", "/admin/login", {"user": "other", "password": pw})[2]:
+                out.append("a wrong user name")
+            st, hd, _ = http(port, "POST", "/admin/login", {"user": "boss", "password": pw})
+            ck = hd.get("set-cookie", "").split(";")[0]
+            if st != 303 or not ck.startswith("relay_admin=") or "Path=/admin" not in hd.get("set-cookie", ""):
+                out.append(f"admin login: {st} {hd}")
+                return
+            st, _, body = http(port, "GET", "/admin", cookie=ck)
+            check = re.search(rb"name=check value='([^']+)'", body)
+            if st != 200 or b"PEND" not in body or b"ANN" not in body or not check:
+                out.append(f"admin page: {st}")
+                return
+            check = check.group(1).decode()
+            settings = {"code": "PEND", "title": "Pending Two", "min": "2", "max": "3", "rate": "30", "delay": "1",
+                        "countdown": "15", "max_minutes": "5", "score": "laps", "other": "crashes",
+                        "rank": "score,-other"}
+            st, hd, _ = http(port, "POST", "/admin/game", {**settings, "action": "approve"}, ck)
+            if on_loop(relay.registry.get, "PEND")[0] != "pending":
+                out.append("approved without the check value")
+            st, hd, _ = http(port, "POST", "/admin/game", {**settings, "action": "approve", "check": check}, ck)
+            s = on_loop(relay.registry.get, "PEND")
+            if s[0] != "approved" or s[1]["players"] != [2, 3] or s[1]["score"] != "LAPS" \
+                    or "PEND" not in relay.catalog:
+                out.append(f"approve: {hd.get('location')} {s}")
+            http_multipart(port, "/admin/logo", {"code": "PEND", "check": check}, {"logo": ("l.png", png)}, ck)
+            if on_loop(relay.registry.logo, "PEND") != png or http(port, "GET", "/logo?game=PEND")[2] != png:
+                out.append("set logo")
+            http(port, "POST", "/admin/game", {"code": "PEND", "action": "nologo", "check": check}, ck)
+            if on_loop(relay.registry.logo, "PEND"):
+                out.append("clear logo")
+            http(port, "POST", "/admin/game", {"code": "PEND", "action": "deny", "check": check}, ck)
+            if on_loop(relay.registry.get, "PEND")[0] != "denied" or "PEND" in relay.catalog:
+                out.append("deny")
+            http(port, "POST", "/admin/game", {"code": "PEND", "action": "remove", "check": check}, ck)
+            if on_loop(relay.registry.get, "PEND") is not None:
+                out.append("remove")
+            http(port, "POST", "/admin/player", {"name": "ANN", "new": "AMY", "action": "rename", "check": check},
+                 ck)
+            if on_loop(relay.stats.check, "AMY", tok_a) != "ok":
+                out.append("rename")
+            st, _, body = http(port, "POST", "/admin/player", {"name": "AMY", "action": "token", "check": check},
+                               ck)
+            new = re.search(rb"Token: <code>([0-9A-F]{16})</code>", body)
+            if not new or on_loop(relay.stats.check, "AMY", bytes.fromhex(new.group(1).decode())) != "ok" \
+                    or on_loop(relay.stats.check, "AMY", tok_a) == "ok":
+                out.append(f"new token: {st}")
+            http(port, "POST", "/admin/player", {"name": "BEN", "action": "reset", "check": check}, ck)
+            if [r[1] for r in on_loop(relay.stats.board, "ARNA")] != ["AMY"]:
+                out.append("reset")
+            http(port, "POST", "/admin/player", {"name": "BEN", "action": "delete", "check": check}, ck)
+            if on_loop(relay.stats.check, "BEN", bytes(8)) != "guest":
+                out.append("delete")
+            new_pw = "changed-" + "y" * 8
+            _, hd2, _ = http(port, "POST", "/admin/login", {"user": "boss", "password": pw})
+            ck2 = hd2.get("set-cookie", "").split(";")[0]          # (a second session, to be ended)
+            for bad, why in (({"current": "nope", "new": new_pw, "again": new_pw}, b"current password is wrong"),
+                             ({"current": pw, "new": "short", "again": "short"}, b"At least 12"),
+                             ({"current": pw, "new": new_pw, "again": new_pw + "z"}, b"differ")):
+                body = http(port, "POST", "/admin/password", {**bad, "check": check}, ck)[2]
+                if why not in body:
+                    out.append(f"change password {why!r}: {body[-200:]!r}")
+            if not W.verify_password(pwfile, pw, "boss"):
+                out.append("a refused change changed the password")
+            st, hd, _ = http(port, "POST", "/admin/password", {"current": pw, "new": new_pw, "again": new_pw,
+                                                               "check": check}, ck)
+            if "Password%20changed" not in hd.get("location", "") or not W.verify_password(pwfile, new_pw, "boss") \
+                    or W.verify_password(pwfile, pw) or W.read_credentials(pwfile)[0] != "boss":
+                out.append(f"change password: {st} {hd.get('location')}")
+            if b"Password" not in http(port, "GET", "/admin", cookie=ck2)[2]:
+                out.append("another admin session lived on after the password change")
+            http(port, "POST", "/admin/logout", {"check": check}, ck)
+            if b"Password" not in http(port, "GET", "/admin", cookie=ck)[2]:
+                out.append("the admin session lived on after logout")
+            if http(port, "POST", "/admin/login", {"user": "boss", "password": new_pw})[0] != 303:
+                out.append("login with the new password")
+            for _ in range(5):
+                http(port, "POST", "/admin/login", {"user": "boss", "password": "nope"})
+            if b"Too many" not in http(port, "POST", "/admin/login", {"user": "boss", "password": new_pw})[2]:
+                out.append("no limit on admin logins")
+
+        try:
+            await asyncio.to_thread(run)
+        finally:
+            relay.stop.set()
+            await asyncio.wait_for(server, 15)
+            relay.close()
+        return out
+
+
+def sdk_tool(name):
+    """cc65's tool (ca65, ld65, cl65) as client/build.py finds it, or None."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "client"))
+    import build as cbuild
+    return cbuild.tool(name)
+
+
+def dots(history, steps, mask, size=1):
+    """sdk/example.s's game in Python: the dots' places after these steps
+    (each a row of 4 inputs of size bytes; DOTS reads the first), and the
+    RESULT at step steps - 1."""
+    x, y, m, res = [4, 20, 36, 12], [10] * 4, mask, None
+    for s, row in enumerate(history):
+        for i, b in enumerate(row[::size]):
+            if not m & (1 << i):
+                continue
+            if b == P.ABSENT:
+                m &= ~(1 << i)
+                continue
+            if b & 1:
+                y[i] = (y[i] - 1) % 21
+            if b & 2:
+                y[i] = (y[i] + 1) % 21
+            if b & 4:
+                x[i] = (x[i] - 1) % 40
+            if b & 8:
+                x[i] = (x[i] + 1) % 40
+        if s == steps - 1:
+            live = [i for i in range(4) if m & (1 << i)]
+            win = max(live, key=lambda i: (x[i], -i)) if live else 0xFF
+            res = (s, win, tuple(x), tuple(y))
+    return x, y, res
+
+
+async def t_web_proxy():
+    """Behind the HTTPS proxy (web_proxy): the visitor's address is the last
+    of X-Forwarded-For, so the admin pages are refused to an outside address
+    sent through the proxy and served to a LAN one, and the login limit
+    counts per visitor; cookies are Secure over HTTPS. Without web_proxy the
+    header is ignored."""
+    import http.client
+    import web as W
+
+    def get(port, path, fwd=None, proto=None, method="GET", body=None):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        hd = {}
+        if fwd:
+            hd["X-Forwarded-For"] = fwd
+        if proto:
+            hd["X-Forwarded-Proto"] = proto
+        if body is not None:
+            hd["Content-Type"] = "application/x-www-form-urlencoded"
+        c.request(method, path, body, hd)
+        r = c.getresponse()
+        res = (r.status, {k.lower(): v for k, v in r.getheaders()}, r.read())
+        c.close()
+        return res
+
+    out = []
+    with tempfile.TemporaryDirectory() as tmp:
+        pwfile = Path(tmp) / "admin.pw"
+        W.write_credentials(pwfile, "boss", "proxy-test-" + "x" * 8)
+        for proxy in (True, False):
+            relay = Relay(quiet=True, request_every=0)
+            server = asyncio.create_task(serve("127.0.0.1", 0, relay=relay, web=("127.0.0.1", 0),
+                                               admin=str(pwfile), web_proxy=proxy))
+            await relay.ready.wait()
+            port = relay.web_port
+            outside = (await asyncio.to_thread(get, port, "/admin", "10.0.0.1, 203.0.113.9", "https"))[0]
+            lan = (await asyncio.to_thread(get, port, "/admin", "203.0.113.9, 192.168.1.254", "https"))[0]
+            st, hd, _ = await asyncio.to_thread(get, port, "/register", "203.0.113.9", "https")
+            secure = "Secure" in hd.get("set-cookie", "")
+            relay.stop.set()
+            await asyncio.wait_for(server, 15)
+            relay.close()
+            if proxy and (outside != 404 or lan != 200 or not secure):
+                out.append(f"behind the proxy: outside {outside}, LAN {lan}, Secure {secure}")
+            if not proxy and (outside != 200 or secure):
+                out.append(f"without web_proxy the header counted: outside {outside}, Secure {secure}")
+    return out
+
+
+async def t_sdk_asm():
+    return await sdk_dots(1)
+
+
+async def t_sdk_asm_wide():
+    """DOTS built with RELAY_INPUT=2 for a game registered with 2-byte
+    input: the same match, rows of 8 bytes, its HELLO and START checked."""
+    return await sdk_dots(2)
+
+
+async def sdk_dots(size):
+    """sdk/relay.inc in a C64: DOTS (sdk/example.s, 100 steps) in the
+    simulator joins a group against the relay with a fake player: past the
+    CHALLENGE, START, every step run exactly as the relay made it (its dots
+    where a Python replay of the relay's steps puts them), its RESULT agreed
+    and recorded, END shown. Skipped without ca65."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "client"))
+    from sim6502 import C64, UCI
+    ca65, ld65 = sdk_tool("ca65"), sdk_tool("ld65")
+    if not ca65 or not ld65:
+        print("    (skipped: no ca65/ld65; set VICX_CC65)")
+        return []
+    sdk = Path(__file__).resolve().parent / "sdk"
+    with tempfile.TemporaryDirectory() as tmp:
+        obj, prg, lbl = (str(Path(tmp) / n) for n in ("dots.o", "dots.prg", "dots.lbl"))
+        subprocess.run([ca65, "-g", "-t", "none", "-D", "DEMO_STEPS=100", "-D", f"RELAY_INPUT={size}",
+                        "-I", str(sdk), "-o", obj, str(sdk / "example.s")], check=True)
+        subprocess.run([ld65, "-C", str(sdk / "example.cfg"), "-o", prg, "-Ln", lbl, obj], check=True)
+        prg = Path(prg).read_bytes()
+        labels = {ln.split()[2].lstrip("."): int(ln.split()[1], 16) for ln in Path(lbl).read_text().splitlines()}
+    games = {**load_games(), "DEMO": {"title": "Dots", "players": [2, 4], "rate": 25, "delay": 1,
+                                      "countdown": 1, "max_minutes": 5, "score": "X", "other": "Y",
+                                      "rank": ["wins"], "input": size}}
+    relay = Relay(games=games, countdown=0.5, rate=25, quiet=not VERBOSE, request_every=0, drop=3.0)
+    server = asyncio.create_task(serve("127.0.0.1", 0, relay=relay))
+    await relay.ready.wait()
+    out = []
+    uci = UCI({"/SD": {"VICX.RLY": f"127.0.0.1:{relay.port}\r\n".encode()}})
+    c64 = C64(prg, uci)
+    bot = FakePlayer("BOT", script_seed=7, quiet=not VERBOSE, sums=False, group="TEST", game="DEMO", size=size)
+
+    def run():
+        c64.call(labels["start"])
+        return c64.run(timeout=90)
+
+    try:
+        bot_task = asyncio.create_task(bot.run("127.0.0.1", relay.port, 1, 20.0))
+        done = await asyncio.to_thread(run)
+        await asyncio.wait_for(bot_task, 30)
+    finally:
+        relay.stop.set()
+        await asyncio.wait_for(server, 15)
+        uci.close()
+        relay.close()
+    text = c64.text()
+    if not done or "GAME OVER" not in text:
+        return out + [f"DOTS did not finish (done={done}); the screen:\n{text}"]
+    if not relay.challenges:
+        out.append("no CHALLENGE: the cookie path was not used")
+    if len(relay.games) != 1:
+        return out + [f"{len(relay.games)} games"]
+    g = relay.games[0]
+    if g.end_reason != P.END_ROUND or text.splitlines()[2].rstrip()[-1:] != "2":
+        out.append(f"the end: reason {g.end_reason}, shown {text.splitlines()[2]!r}")
+    x, y, res = dots(g.history, 100, g.mask_at_start, size)
+    if any(len(row) != 4 * size for row in g.history):
+        out.append(f"rows of {set(len(row) for row in g.history)} bytes, expected {4 * size}")
+    held = c64.word(labels["next"])          # (relay::next)
+    mem_x = list(c64.mem[labels["dx"]:labels["dx"] + 4])
+    mem_y = list(c64.mem[labels["dy"]:labels["dy"] + 4])
+    hx, hy, _ = dots(g.history[:held] if held else g.history, 100, g.mask_at_start, size)
+    live = [i for i in range(4) if g.mask_at_start & (1 << i)]
+    if [mem_x[i] for i in live] != [hx[i] for i in live] or [mem_y[i] for i in live] != [hy[i] for i in live]:
+        out.append(f"the C64's dots {mem_x} {mem_y} (held {held}), the relay's steps give {hx} {hy}")
+    if g.result is None or (g.result[0], g.result[1]) != (res[0], res[1]) \
+            or [g.result[2][i] for i in live] != [res[2][i] for i in live]:
+        out.append(f"RESULT {g.result}, the replay's {res}")
+    return out
+
+
+async def t_sdk_c():
+    """sdk/relay.c in a C64: example.c, built with cl65 -t c64 and run in the
+    simulator, asks the relay for X-Racer's leaderboard (past the CHALLENGE)
+    and draws it: the players in rank order with their counts. Skipped
+    without cl65."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "client"))
+    from sim6502 import C64, UCI
+    cl65 = sdk_tool("cl65")
+    if not cl65:
+        print("    (skipped: no cl65; set VICX_CC65)")
+        return []
+    sdk = Path(__file__).resolve().parent / "sdk"
+    with tempfile.TemporaryDirectory() as tmp:
+        prg = Path(tmp) / "c.prg"
+        for n in (4, 2):                            # (relay.c builds for each input size)
+            subprocess.run([cl65, "-t", "c64", "-O", f"-DRELAY_INPUT={n}", "-o", str(prg), "--obj-path", tmp,
+                            str(sdk / "relay.c"), str(sdk / "example.c")], check=True, cwd=tmp,
+                           capture_output=True)
+        subprocess.run([cl65, "-t", "c64", "-O", "-o", str(prg), "--obj-path", tmp, str(sdk / "example.c"),
+                        str(sdk / "relay.c")], check=True, cwd=tmp)
+        prg = prg.read_bytes()
+    relay = Relay(quiet=not VERBOSE, request_every=0)
+    server = asyncio.create_task(serve("127.0.0.1", 0, relay=relay))
+    await relay.ready.wait()
+    relay.stats.register("ACE")
+    relay.stats.register("BOB")
+    rec(relay, "RACR", "BOB", "ACE", score=7)
+    rec(relay, "RACR", "BOB", score=3)
+    uci = UCI({"/SD": {"VICX.RLY": f"127.0.0.1:{relay.port}\r\n".encode()}})
+    c64 = C64(prg, uci)
+    c64.mem[0xFF81:0xFFF0] = bytes([0x60]) * (0xFFF0 - 0xFF81)   # (the KERNAL's entries: RTS; cc65's start
+    try:                                                         # prints a character to set the charset)
+        c64.call(2061)                                  # (the BASIC stub's SYS)
+        done = await asyncio.to_thread(c64.run, None, None, 60)
+    finally:
+        relay.stop.set()
+        await asyncio.wait_for(server, 15)
+        uci.close()
+        relay.close()
+    lines = c64.screen()
+    out = []
+    if not done:
+        out.append("example.c did not return")
+    if not relay.challenges:
+        out.append("no CHALLENGE: the cookie path was not used")
+    want = [("1", "BOB", "2", "10"), ("2", "ACE", "0", "7")]
+    got = [tuple(ln.split()[:4]) for ln in lines[3:5]]
+    if not lines[0].startswith("LEADERBOARD RACR") or not lines[1].startswith("2 PLAYERS") or got != want:
+        out.append("the screen:\n" + "\n".join(lines[:6]))
+    return out
+
+
+async def t_c64_manager():
+    """The C64 relay manager (client/relaymgr.inc), built with ca65 and run
+    in client/sim6502.py's C64 against the relay: VICX.RLY picks the relay;
+    CHANGE NAME registers a name (past the CHALLENGE) and writes VICX.ID,
+    then a taken name is refused and a free one renames it; the games list
+    and a leaderboard with the player's own row; RESET in one game and in
+    every game; RUN/STOP returns with the registers and zero page as they
+    were. Skipped without ca65."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "client"))
+    import build as cbuild
+    from sim6502 import C64, UCI
+    try:
+        prg = cbuild.build().read_bytes()
+    except FileNotFoundError:
+        print("    (skipped: no ca65/ld65; set VICX_CC65)")
+        return []
+    labels = {}
+    for line in (cbuild.BUILD / "relaymgr.lbl").read_text().splitlines():
+        _, addr, name = line.split()
+        labels[name.lstrip(".")] = int(addr, 16)
+    relay = Relay(countdown=0.3, rate=RATE, quiet=not VERBOSE, request_every=0)
+    server = asyncio.create_task(serve("127.0.0.1", 0, relay=relay))
+    await relay.ready.wait()
+    loop, out = asyncio.get_running_loop(), []
+    uci = UCI({"/SD": {"VICX.RLY": f"127.0.0.1:{relay.port}\r\n".encode()}})
+    c64 = C64(prg, uci)
+
+    def on_loop(f, *args):
+        async def call():
+            return f(*args)
+        return asyncio.run_coroutine_threadsafe(call(), loop).result(5)
+
+    def wait(text, seconds=20):
+        if not c64.run(until=lambda: text in c64.text(), timeout=seconds):
+            raise AssertionError(f"waited for {text!r}; the screen:\n" + c64.text())
+
+    def run():
+        c64.mem[0xFB:0xFF] = b"\x11\x22\x33\x44"
+        c64.mem[0xD020], c64.mem[0xD018] = 5, 0x17
+        c64.call(labels["run"])
+        wait("RELAY MANAGER")
+        wait(f"127.0.0.1:{relay.port}")
+        c64.press("2")
+        wait("CHANGE NAME")
+        c64.type("ACE")
+        c64.press("RETURN")
+        wait("SAVED IN VICX.ID")
+        idf = uci.files["/SD"].get("VICX.ID", b"")
+        tok = idf[8:]
+        if idf[:8] != P.pad("ACE", 8) or on_loop(relay.stats.check, "ACE", tok) != "ok":
+            out.append(f"VICX.ID after registering: {idf!r}")
+        if "TOKEN  " + tok.hex().upper() not in c64.text():
+            out.append("the main screen does not show the token")
+        on_loop(relay.stats.register, "BOB")
+        c64.press("2")
+        wait("CHANGE NAME")
+        for _ in range(3):
+            c64.press("DEL")
+        c64.type("BOB")
+        c64.press("RETURN")
+        wait("TAKEN")
+        for _ in range(3):
+            c64.press("DEL")
+        c64.type("CAT")
+        c64.press("RETURN")
+        wait("SAVED IN VICX.ID")
+        if uci.files["/SD"]["VICX.ID"] != P.pad("CAT", 8) + tok or on_loop(relay.stats.check, "CAT", tok) != "ok":
+            out.append(f"VICX.ID after the rename: {uci.files['/SD']['VICX.ID']!r}")
+        on_loop(rec, relay, "ARNA", "CAT", "BOB")
+        on_loop(rec, relay, "RACR", "CAT")
+        c64.press("1")
+        wait("A  ARNA  ARENA")
+        line = next(l for l in c64.screen() if "ARNA" in l)
+        if not line.endswith(" 2"):
+            out.append(f"ARNA's line: {line!r}")
+        c64.press("A")
+        wait("KILLS DEATH")
+        wait("YOU")
+        if VERBOSE:
+            print(c64.text())
+        rows = [l for l in c64.screen()[4:17] if "CAT" in l]
+        if len(rows) != 2 or not rows[0].split()[:2] == ["1", "CAT"]:
+            out.append(f"the board's CAT rows: {rows}")
+        c64.press("R")
+        wait("Y/N")
+        c64.press("Y")
+        wait("RESULTS REMOVED: 1")
+        if any("CAT" in l for l in c64.screen()[4:17]):
+            out.append("CAT still on the ARNA board after the reset")
+        if [x[1] for x in on_loop(relay.stats.board, "ARNA")] != ["BOB"]:
+            out.append("the ARNA reset did not reach the relay")
+        c64.press("STOP")
+        wait("GAMES ON THE RELAY")
+        c64.press("STOP")
+        wait("RUN/STOP  BACK")
+        c64.press("3")
+        wait("Y/N")
+        c64.press("Y")
+        wait("RESULTS REMOVED: 1")
+        if on_loop(relay.stats.board, "RACR"):
+            out.append("the reset of every game left the RACR result")
+        c64.keys.add((7, 7))
+        if not c64.run(timeout=10):
+            out.append("RUN/STOP did not return")
+        if bytes(c64.mem[0xFB:0xFF]) != b"\x11\x22\x33\x44" or c64.mem[0xD020] != 5 or c64.mem[0xD018] != 0x17:
+            out.append("the zero page or the VIC-II registers were not put back")
+        idaddr = labels["id"]
+        if bytes(c64.mem[idaddr:idaddr + 16]) != P.pad("CAT", 8) + tok or c64.mem[labels["idok"]] != 1:
+            out.append("rm::id is not VICX.ID's")
+
+    try:
+        await asyncio.to_thread(run)
+    except AssertionError as e:
+        out.append(str(e))
+    finally:
+        uci.close()
+        relay.stop.set()
+        await asyncio.wait_for(server, 15)
+        relay.close()
+    return out
+
+
 TESTS = [t_two_clean, t_two_lossy, t_four_lossy, t_desync_found, t_leave,
          t_countdown, t_groups, t_lobby_leave, t_result_ends, t_rejoin, t_late_joiner,
          t_stats, t_draw, t_taken, t_two_games, t_unknown_game,
          t_rename, t_lobby_rejoin, t_request, t_pending_play, t_approve, t_request_limits,
-         t_lobby_change, t_registry_broken, t_challenge, t_address_check, t_v3, t_request_tool]
+         t_lobby_change, t_registry_broken, t_challenge, t_address_check, t_v3, t_request_tool,
+         t_manager, t_web, t_site, t_admin, t_web_proxy, t_c64_manager, t_sdk_asm, t_sdk_c,
+         t_input_size, t_input_request, t_sdk_asm_wide]
 
 
 def main():
