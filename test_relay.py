@@ -1542,6 +1542,15 @@ async def t_admin():
                 out.append(f"admin page: {st}")
                 return
             check = check.group(1).decode()
+            if b"<option value=PEND>" not in body or b"name=title" in body \
+                    or b"<option value='' selected>Choose a game" not in body:
+                out.append("the admin page: no game chooser, or a game shown before one is chosen")
+            body = http(port, "GET", "/admin?game=PEND", cookie=ck)[2]
+            if b"<option value=PEND selected>" not in body or b"name=title value='Pending'" not in body:
+                out.append("/admin?game=PEND does not show PEND's settings")
+            body = http(port, "GET", "/admin?game=ARNA", cookie=ck)[2]
+            if b"built in" not in body or b"Arena" not in body or b"action=/admin/game>" in body:
+                out.append("/admin?game=ARNA: not shown read-only as built in")
             settings = {"code": "PEND", "title": "Pending Two", "min": "2", "max": "3", "rate": "30", "delay": "1",
                         "countdown": "15", "max_minutes": "5", "score": "laps", "other": "crashes",
                         "rank": "score,-other", "input": "2"}
@@ -1550,6 +1559,8 @@ async def t_admin():
                 out.append("approved without the check value")
             st, hd, _ = http(port, "POST", "/admin/game", {**settings, "action": "approve", "check": check}, ck)
             s = on_loop(relay.registry.get, "PEND")
+            if "game=PEND" not in hd.get("location", ""):
+                out.append(f"after approve, PEND is no longer chosen: {hd.get('location')}")
             if s[0] != "approved" or s[1]["players"] != [2, 3] or s[1]["score"] != "LAPS" or s[1]["input"] != 2 \
                     or "PEND" not in relay.catalog:
                 out.append(f"approve: {hd.get('location')} {s}")

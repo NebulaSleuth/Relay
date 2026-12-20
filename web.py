@@ -763,9 +763,36 @@ this page reads it in your browser and fills in both fields. The file isn't uplo
         except sqlite3.Error as e:
             rows, out = [], out + f"<p class=err>The registry can't be read: {esc(e)}</p>"
         out += "<h2>Game registrations</h2>"
-        if not rows:
-            out += "<p>No requests yet.</p>"
+        sel, own = query.get("game", ""), self.relay.own
+        pending = sum(1 for r in rows if r[1] == "pending")
+        opts = "".join(f"<option value={c}{' selected' if c == sel else ''}>{esc(c)} · "
+                       f"{esc(json.loads(s).get('title', ''))} ({esc(st)})</option>" for c, st, s, _, _ in rows)
+        if own:
+            opts += ("<optgroup label='Built in (games.json)'>"
+                     + "".join(f"<option value={c}{' selected' if c == sel else ''}>{esc(c)} · "
+                               f"{esc(g.get('title', ''))}</option>" for c, g in sorted(own.items()))
+                     + "</optgroup>")
+        out += (f"<form method=get action=/admin><select name=game onchange='this.form.submit()'>"
+                f"<option value=''{'' if sel else ' selected'}>Choose a game</option>{opts}</select> "
+                f"<button>Show</button> <span class=hint>{len(rows)} registered or requested"
+                f"{f', {pending} pending' if pending else ''}; {len(own)} built in</span></form>")
+        if sel in own:
+            g = own[sel]
+            logo = (f"<img class=pix style='max-width:16rem;background:#000;display:block;margin:.5rem 0' "
+                    f"src='/logo?game={sel}' alt=''>" if self.logo_bytes(sel) else "<p class=hint>No logo.</p>")
+            facts = [("Players", f"{g['players'][0]} to {g['players'][1]}"), ("Rate, delay",
+                     f"{g['rate']} Hz, {g['delay']} steps"), ("Input bytes", g.get("input", 1)),
+                     ("Countdown", f"{g.get('countdown', '-')} s"), ("Longest", f"{g.get('max_minutes', '-')} min"),
+                     ("Counts", f"{g.get('score', '')}, {g.get('other', '')}"),
+                     ("Rank", ",".join(g.get("rank", [])))]
+            out += (f"<div class=panel><h3 style='margin-top:0'><code>{esc(sel)}</code> {esc(g.get('title', ''))} "
+                    f"<small class=hint>built in</small></h3>{logo}<table>"
+                    + "".join(f"<tr><th>{k}</th><td>{esc(v)}</td></tr>" for k, v in facts)
+                    + "</table><p class=hint>Set in games.json (the logo in logos/), not here: edit it, "
+                      "push, and the relay restarts with it.</p></div>")
         for code, status, s, req, src in rows:
+            if code != sel:
+                continue
             s = json.loads(s)
             logo = (f"<img class=pix style='max-width:16rem;background:#000;display:block;margin:.5rem 0' "
                     f"src='/admin/logo?game={code}' alt=''>" if reg.logo(code) else "<p class=hint>No logo.</p>")
@@ -841,7 +868,7 @@ this page reads it in your browser and fills in both fields. The file isn't uplo
                                "other": form.get("other", "").strip().upper(),
                                "rank": [k.strip() for k in form.get("rank", "").split(",") if k.strip()]}
                 except ValueError:
-                    return self.redirect("/admin?e=1&m=" + urllib.parse.quote("Numbers only, please."))
+                    return self.redirect(f"/admin?game={urllib.parse.quote(code)}&e=1&m=" + urllib.parse.quote("Numbers only, please."))
                 why = reg.decide(code, "approved", changes)
             elif act == "deny":
                 why = reg.decide(code, "denied")
@@ -854,11 +881,11 @@ this page reads it in your browser and fills in both fields. The file isn't uplo
         except sqlite3.Error as e:
             why = f"the registry: {e}"
         if why:
-            return self.redirect("/admin?e=1&m=" + urllib.parse.quote(why))
+            return self.redirect(f"/admin?game={urllib.parse.quote(code)}&e=1&m=" + urllib.parse.quote(why))
         self.relay.read_registry()
         self.relay.log("admin_game", game=code, action=act, addr=ip)
         done = {"approve": "approved", "deny": "denied", "remove": "removed", "nologo": "logo removed"}[act]
-        return self.redirect("/admin?m=" + urllib.parse.quote(f"{code} {done}."))
+        return self.redirect(f"/admin?{'' if act == 'remove' else f'game={urllib.parse.quote(code)}&'}m=" + urllib.parse.quote(f"{code} {done}."))
 
     def admin_logo(self, form, files, ip, **_):
         code = form.get("code", "")
@@ -867,9 +894,9 @@ this page reads it in your browser and fills in both fields. The file isn't uplo
         except sqlite3.Error as e:
             why = f"the registry: {e}"
         if why:
-            return self.redirect("/admin?e=1&m=" + urllib.parse.quote(f"{code}: {why}"))
+            return self.redirect(f"/admin?game={urllib.parse.quote(code)}&e=1&m=" + urllib.parse.quote(f"{code}: {why}"))
         self.relay.log("admin_logo", game=code, addr=ip)
-        return self.redirect("/admin?m=" + urllib.parse.quote(f"{code}: logo set."))
+        return self.redirect(f"/admin?game={urllib.parse.quote(code)}&m=" + urllib.parse.quote(f"{code}: logo set."))
 
     def admin_logo_get(self, adm, query, **_):
         game = P.clean_game(query.get("game", "").encode("ascii", "replace")) or ""
