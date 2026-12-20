@@ -280,8 +280,9 @@ class Game:
         row = list(P.absent(n) * P.MAX_PLAYERS)
         for p in self.players.values():
             if p.gone_at is None:                   # (the first byte's top bit cleared:
-                row[p.slot * n:p.slot * n + n] = p.input            # $FF is ABSENT)
-                row[p.slot * n] &= 0x7F
+                row[p.slot * n:p.slot * n + n] = p.input            # $FF is ABSENT; a
+                b = row[p.slot * n]                                 # live $FF is 0, as in 3/4)
+                row[p.slot * n] = 0 if b == P.ABSENT else b & 0x7F
         self.history.append(tuple(row))
         if self.replay_file:
             self.replay_file.write(bytes(row).hex() + "\n")
@@ -451,11 +452,16 @@ class Relay(asyncio.DatagramProtocol):
         for lb in list(self.lobbies):
             if lb.game not in self.catalog and lb.game not in self.pending:
                 self.close_lobby(lb, "the game is no longer registered or pending")
+            elif self.cfg(lb.game).get("input", 1) != lb.cfg.get("input", 1):
+                self.close_lobby(lb, "the game's input size changed", sized=True)
         return True
 
-    def close_lobby(self, lb, why):
+    def close_lobby(self, lb, why, sized=False):
+        """Close a waiting lobby: REFUSED 6, or for a changed input size REFUSED
+        8 (2 before version 5), so the players' games say why."""
         for p in lb.players.values():
-            self.transport.sendto(P.refused(P.REFUSE_GAME), p.addr)
+            code = (P.REFUSE_INPUT if p.version >= 5 else P.REFUSE_VERSION) if sized else P.REFUSE_GAME
+            self.transport.sendto(P.refused(code), p.addr)
             self.where.pop(p.addr, None)
         self.lobbies.remove(lb)
         self.log("lobby_closed", game=lb.game, group=lb.group or "public", players=len(lb.players), why=why)
@@ -700,7 +706,8 @@ class Relay(asyncio.DatagramProtocol):
 
     def lobby_for(self, game, group):
         for lb in self.lobbies:
-            if lb.game == game and lb.group == group and len(lb.players) < lb.max_players:
+            if (lb.game == game and lb.group == group and len(lb.players) < lb.max_players
+                    and lb.cfg.get("input", 1) == self.cfg(game).get("input", 1)):
                 return lb
         lb = Lobby(self, game, group)
         self.lobbies.append(lb)

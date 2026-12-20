@@ -196,9 +196,11 @@ class Stats:
 
     def record(self, game, group, steps, rate, players):
         """players: dicts name, slot, score, other, win, steps, registered.
-        Records the match for the registered ones; returns its id (or None
-        when none was registered)."""
-        ours = [p for p in players if p["registered"]]
+        Records the match for the registered ones (still registered: one
+        deleted or renamed during the match is left out); returns its id (or
+        None when none was registered)."""
+        ours = [p for p in players if p["registered"]
+                and self.db.execute("SELECT 1 FROM players WHERE name = ?", (p["name"],)).fetchone()]
         if not ours:
             return None
         detail = json.dumps([{k: p[k] for k in ("name", "slot", "score", "other", "win", "registered")}

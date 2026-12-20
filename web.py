@@ -183,8 +183,12 @@ class Web:
     async def handle(self, reader, writer):
         try:
             status, headers, body = await asyncio.wait_for(self.serve(reader, writer), 10)
-        except (asyncio.TimeoutError, ConnectionError, ValueError, asyncio.IncompleteReadError):
+        except (asyncio.TimeoutError, ConnectionError, ValueError, asyncio.IncompleteReadError,
+                asyncio.LimitOverrunError):
             status, headers, body = 400, {}, b"bad request"
+        except Exception as e:                      # (a bug or the database: answer, log, go on)
+            self.relay.log("web_error", error=f"{type(e).__name__}: {e}")
+            status, headers, body = 500, {}, b"server error"
         try:
             head = [f"HTTP/1.1 {status} {STATUS_TEXT.get(status, '')}",
                     "Connection: close", f"Content-Length: {len(body)}",
@@ -248,17 +252,18 @@ class Web:
             aid = jar.get(ADMIN_COOKIE)
             adm = self.admin_session(aid)
             if method == "POST" and url.path != "/admin/login" and (
-                    not adm or not secrets.compare_digest(form.get("check", ""), adm["check"])):
+                    not adm or not same(form.get("check", ""), adm["check"])):
                 return self.redirect("/admin")
             route = ROUTES.get((method, url.path))
             if route is None or (not adm and url.path not in ("/admin", "/admin/login")):
                 return self.redirect("/admin") if route else (404, {"Content-Type": "text/plain"}, b"not found")
-            return route(self, adm=adm, aid=aid, query=query, form=form, files=files, ip=ip)
+            out = route(self, adm=adm, aid=aid, query=query, form=form, files=files, ip=ip)
+            return await out if asyncio.iscoroutine(out) else out      # (the password pages: scrypt)
         if method == "POST" and url.path == "/register":
-            if not jar.get(FORM_COOKIE) or not secrets.compare_digest(form.get("form", ""), jar[FORM_COOKIE]):
+            if not jar.get(FORM_COOKIE) or not same(form.get("form", ""), jar[FORM_COOKIE]):
                 return self.page("Expired", "<p class=err>The form had expired. "
                                  "<a href='/register'>Please fill it in again.</a></p>", sess, 403)
-        elif method == "POST" and (not sess or not secrets.compare_digest(form.get("check", ""), sess["check"])) \
+        elif method == "POST" and (not sess or not same(form.get("check", ""), sess["check"])) \
                 and url.path != "/login":
             return self.page("Expired", "<p class=err>Your session has ended. Please log in again.</p>", None, 403)
         if method == "GET" and url.path.startswith("/docs/sdk/"):
@@ -372,7 +377,7 @@ class Web:
             "through the relay, and a leaderboard for every game. Pick a game for its high scores.</p>"
             f"<div class=games>{cards}</div>"
             "<div class=panel><h2>Making a networked C64 game?</h2><p>Any lockstep game for 2 to 4 players with "
-            "one input byte a step can use the relay. Read the <a href='/docs'>developers' guide</a>, then "
+            "an input of 1, 2 or 4 bytes a step can use the relay. Read the <a href='/docs'>developers' guide</a>, then "
             "<a href='/register'>register your game</a>.</p></div>"), sess)
 
     def board_page(self, sess, query, **_):
@@ -573,11 +578,12 @@ this page reads it in your browser and fills in both fields. The file isn't uplo
             out += ("<table><tr><th>Game</th><th class=n>Rank</th><th class=n>Matches</th><th class=n>Wins</th>"
                     "<th class=n>Score</th><th class=n>Other</th><th></th></tr>")
             for game, (rank, matches, wins, score, other) in hist.items():
-                title = esc(self.relay.catalog.get(game, {}).get("title", game))
+                raw = self.relay.catalog.get(game, {}).get("title", game)
+                title = esc(raw)
                 out += (f"<tr><td><a href='/board?game={game}'>{title}</a></td><td class=n>{rank}</td>"
                         f"<td class=n>{matches}</td><td class=n>{wins}</td><td class=n>{score}</td>"
                         f"<td class=n>{other}</td><td><form class=inline method=post action=/reset "
-                        f"onsubmit=\"return confirm('Remove your {title} history? It cannot be undone.')\">"
+                        f"onsubmit=\"return confirm({js(f'Remove your {raw} history? It cannot be undone.')})\">"
                         f"{hidden}<input type=hidden name=game value={game}>"
                         f"<button class=danger>Reset</button></form></td></tr>")
             out += (f"</table><form method=post action=/reset onsubmit=\"return confirm("
@@ -594,7 +600,12 @@ this page reads it in your browser and fills in both fields. The file isn't uplo
                 f"<form method=post action=/logout>{hidden}<button>Log out</button></form>")
         return self.page(sess["name"], out, sess)
 
-    def rename(self, sess, form, **_):
+    def logged_out(self, sid):
+        """The session's name or token no longer holds: end it, to /login."""
+        self.sessions.pop(sid, None)
+        return self.redirect("/login")
+
+    def rename(self, sess, sid, form, **_):
         new = P.clean_name(form.get("name", ""))
         if not new or new != form.get("name", "").upper():
             return self.redirect("/me?m=bad")
@@ -602,28 +613,31 @@ this page reads it in your browser and fills in both fields. The file isn't uplo
             return self.redirect("/me?m=same")
         done = self.relay.stats.rename(sess["name"], sess["token"], new)
         if done is None:
-            return self.redirect("/login")
+            return self.logged_out(sid)
         if not done:
             return self.redirect("/me?m=taken")
-        self.relay.log("web_rename", old=sess["name"], name=new)
-        for s in self.sessions.values():
-            if s["name"] == sess["name"] and s["token"] == sess["token"]:
+        old, token = sess["name"], sess["token"]
+        self.relay.log("web_rename", old=old, name=new)
+        for s in self.sessions.values():           # (every session of the player, this one too)
+            if s["name"] == old and s["token"] == token:
                 s["name"] = new
         return self.redirect("/me?m=renamed")
 
-    def reset(self, sess, form, **_):
+    def reset(self, sess, sid, form, **_):
         game = form.get("game", "")
         if game and game not in self.relay.catalog:
             return self.redirect("/me")
         n = self.relay.stats.reset(sess["name"], sess["token"], game or None)
         if n is None:
-            return self.redirect("/login")
+            return self.logged_out(sid)
         self.relay.log("web_reset", name=sess["name"], game=game or "all", removed=n)
         return self.redirect(f"/me?m=reset&n={n}")
 
-    def vicx_id(self, sess, **_):
+    def vicx_id(self, sess, sid, **_):
         if not sess:
             return self.redirect("/login")
+        if self.relay.stats.check(sess["name"], bytes(sess["token"])) != "ok":
+            return self.logged_out(sid)             # (renamed or deleted elsewhere, a new token)
         return 200, {"Content-Type": "application/octet-stream",
                      "Content-Disposition": 'attachment; filename="VICX.ID"', "Cache-Control": "no-store"}, \
             P.pad(sess["name"], P.NAME_LEN) + bytes(sess["token"])
@@ -665,14 +679,15 @@ this page reads it in your browser and fills in both fields. The file isn't uplo
     def admin_hidden(adm):
         return f"<input type=hidden name=check value='{esc(adm['check'])}'>"
 
-    def admin_login(self, form, ip, **_):
+    async def admin_login(self, form, ip, **_):
         now = time.time()
         minute, hour = int(now // 60), int(now // 3600)
         m, n = self.admin_failed.get(ip, (minute, 0))
         h, nh = self.admin_failed_hour
         if (m == minute and n >= ADMIN_TRIES) or (h == hour and nh >= ADMIN_TRIES_HOUR):
             return self.admin_login_page("Too many tries. Wait and try again later.")
-        if not verify_password(self.admin_file, form.get("password", ""), form.get("user", "").strip()):
+        if not await asyncio.to_thread(verify_password, self.admin_file, form.get("password", ""),
+                                       form.get("user", "").strip()):     # (scrypt: off the relay's loop)
             self.admin_failed[ip] = (minute, (n if m == minute else 0) + 1)
             self.admin_failed_hour = (hour, (nh if h == hour else 0) + 1)
             self.relay.log("admin_login", ok=False, addr=ip)
@@ -680,7 +695,10 @@ this page reads it in your browser and fills in both fields. The file isn't uplo
         for k in [k for k, s in self.admins.items() if s["until"] < now]:
             del self.admins[k]
         aid = secrets.token_urlsafe(24)
-        user = read_credentials(self.admin_file)[0]
+        cred = read_credentials(self.admin_file)
+        if cred is None:
+            return self.admin_login_page("The password file can't be read.")
+        user = cred[0]
         self.admins[aid] = {"check": secrets.token_urlsafe(16), "until": now + ADMIN_SECONDS, "user": user}
         self.relay.log("admin_login", ok=True, user=user, addr=ip)
         return self.redirect("/admin", {"Set-Cookie": f"{ADMIN_COOKIE}={aid}; Path=/admin; HttpOnly; "
@@ -705,17 +723,21 @@ this page reads it in your browser and fills in both fields. The file isn't uplo
   autocomplete=new-password></label>
 <button>Change password</button></fieldset></form>""", adm)
 
-    def admin_password(self, adm, aid, form, ip, **_):
-        if not verify_password(self.admin_file, form.get("current", "")):
+    async def admin_password(self, adm, aid, form, ip, **_):
+        if not await asyncio.to_thread(verify_password, self.admin_file, form.get("current", "")):
             self.relay.log("admin_password", ok=False, user=adm.get("user"), addr=ip)
             return self.admin_password_page(adm, "The current password is wrong.")
         new = form.get("new", "")
         why = password_problem(new) or ("The new passwords differ." if new != form.get("again") else None) \
-            or ("That is the current password." if verify_password(self.admin_file, new) else None)
+            or ("That is the current password." if await asyncio.to_thread(verify_password, self.admin_file, new)
+                else None)
         if why:
             return self.admin_password_page(adm, why)
+        cred = read_credentials(self.admin_file)
+        if cred is None:
+            return self.admin_password_page(adm, "The password file can't be read.")
         try:
-            write_credentials(self.admin_file, read_credentials(self.admin_file)[0], new)
+            await asyncio.to_thread(write_credentials, self.admin_file, cred[0], new)
         except OSError as e:
             return self.admin_password_page(adm, f"The password file can't be written: {e}")
         for k in [k for k in self.admins if k != aid]:          # (every other admin session ends)
@@ -864,6 +886,8 @@ this page reads it in your browser and fills in both fields. The file isn't uplo
         if act == "delete":
             ok = st.delete_player(name)
             msg = f"{name} deleted." if ok else f"{name}: not registered."
+            for k in [k for k, s in self.sessions.items() if s["name"] == name]:
+                del self.sessions[k]
         elif act == "reset":
             msg = f"{name}: {st.admin_reset(name)} results removed."
         elif act == "rename":
@@ -896,6 +920,16 @@ this page reads it in your browser and fills in both fields. The file isn't uplo
 
 def esc(s):
     return html.escape(str(s), quote=True)
+
+
+def js(s):
+    """s as a JavaScript string literal inside an HTML attribute."""
+    return esc(json.dumps(str(s)))
+
+
+def same(a, b):
+    """compare_digest for form values (any text; a str one raises on non-ASCII)."""
+    return secrets.compare_digest(str(a).encode("utf-8", "replace"), str(b).encode("utf-8", "replace"))
 
 
 def cookies(header):

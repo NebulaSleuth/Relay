@@ -66,8 +66,9 @@ Your game can use the relay if all of these hold:
 - **2 to 4 players** in a match.
 - **A small input per player per step: 1, 2 or 4 bytes**, the same for
   every player, set when the game is registered (1 unless you ask for
-  more). In the first byte seven bits are yours: the relay clears its bit 7,
-  and `$FF` there means "this player has left". The other bytes are yours
+  more). In the first byte seven bits are yours: the relay clears its bit 7
+  (a first byte of `$FF` is passed on as 0), and `$FF` there means "this
+  player has left". The other bytes are yours
   whole. So 1 byte gives 7 bits, 2 give 15 and 4 give 31.
   - **1 byte** is right for most action games: the joystick (bits 0-4 up,
     down, left, right, fire), though the bits can mean anything your game
@@ -257,7 +258,7 @@ START was lost brings START again.
 |--------|-------|-------|
 | 0 | 1 | `I` |
 | 1 | 2 | next: the first step you do not hold yet (counting only steps held in order), low 16 bits |
-| 3 | size | your input (bit 7 of its first byte is ignored) |
+| 3 | size | your input (bit 7 of its first byte is ignored; a first byte of `$FF` counts as 0) |
 | 3 + size | 2 | checksum step: the step the checksum is for, low 16 bits; `$FFFF` for none |
 | 5 + size | 2 | checksum: of your game state after that step |
 
@@ -925,7 +926,7 @@ shows a game's leaderboard.
 
 **BASIC: `relay.bas`** (and `relay.prg`, ready to LOAD and RUN) shows a
 game's leaderboard with PEEK and POKE on the command interface
-(`$DF1C`-`$DF1F`, 56604-56607). BASIC is too slow for lockstep at 25 steps
+(`$DF1C`-`$DF1F`, 57116-57119). BASIC is too slow for lockstep at 25 steps
 a second, but fine for the one-off requests: a leaderboard, registering a
 name, or a lobby for a slow game. Upper-case PETSCII letters are ASCII's
 capitals, so strings typed on the C64 go to the relay as they are. Change

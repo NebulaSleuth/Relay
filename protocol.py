@@ -51,7 +51,8 @@ Client to relay:
               keep-alive; after a match it asks for a new lobby)
   I  INPUT    next (2): the first step not yet held in order; input (the
               game's input size: 1 byte before version 5; its first byte's
-              top bit is cleared, as $FF means ABSENT);
+              top bit is cleared, as $FF means ABSENT, and
+              a first byte of $FF is passed on as 0);
               sum step (2) and sum (2): a state checksum, step $FFFF = none
   F  RESULT   step (2) the round ended at, winner (slot, $FF none), score
               (4, slot order), other (4): what the game counts (the arena:
@@ -350,7 +351,7 @@ def parse(data):
     try:
         if t == HELLO and len(b) >= 1 and b[0] not in VERSIONS:
             return t, {"version": b[0]}                 # (answered with REFUSED)
-        if t == HELLO and len(b) == HELLO3_LEN + (b[0] >= 5) + (COOKIE_LEN if b[0] >= 4 else 0):
+        if t == HELLO and b and len(b) == HELLO3_LEN + (b[0] >= 5) + (COOKIE_LEN if b[0] >= 4 else 0):
             n0, n1 = 1 + GAME_LEN, HELLO3_LEN + (b[0] >= 5)
             return t, {"version": b[0], "v": b[0], "game": b[1:n0],
                        "name": b[n0:n0 + NAME_LEN].rstrip(b"\x00").decode("ascii", "replace"),
@@ -380,7 +381,7 @@ def parse(data):
                        "cookie": cookie_of(b[n:])}
         if t == REQUEST and len(b) >= 1 and b[0] not in (4, VERSION):
             return t, {"version": b[0]}                 # (answered with REFUSED, any length)
-        if t == REQUEST and len(b) == REQUEST_LEN + (b[0] >= 5):
+        if t == REQUEST and b and len(b) == REQUEST_LEN + (b[0] >= 5):
             n0, n1 = 1 + GAME_LEN + TITLE_LEN, REQUEST_LEN - COOKIE_LEN + (b[0] >= 5)
             return t, {"version": b[0], "v": b[0], "game": b[1:1 + GAME_LEN],
                        "title": b[1 + GAME_LEN:n0].rstrip(b"\x00").decode("ascii", "replace"),

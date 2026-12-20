@@ -78,18 +78,21 @@ written, and the deploy notes are in the repo.
   `registry.db` (game requests) and `logs/` in this folder. git ignores
   them. `arena.db` holds real tokens: never commit or publish it.
 
-## The relay manager (2026-12-16, not yet committed)
+## The relay manager, the web site and protocol 5 (2026-12-16 to 19, commit 362dd29)
 
 The user asked for a relay manager that games can include, letting players
 manage their ID: rename, reset history, view the registered games and
 their high-score tables. While it was being built they added a web
 interface doing the same, with login by the player's token.
 
-- **Protocol (still version 4, additions only; no shipped message
-  changed):** `U` GAMES → `V` LIST (games with a leaderboard, 6 a page),
+- **Protocol:** version 4 additions first (no shipped message changed):
+  `U` GAMES → `V` LIST (games with a leaderboard, 6 a page),
   `X` RESET → `Z` CLEARED (a name's results removed in one game or all,
   only with its token; shares REGISTER's one-a-second limit). Both
-  cookie-checked. `docs/guide.md` sections 7 and 14.
+  cookie-checked. `docs/guide.md` sections 7 and 14. Then version 5: a
+  game's input is 1, 2 or 4 bytes a player a step (registered with the
+  game); HELLO and REQUEST carry the size, START and STEPS tell it.
+  Versions 3 and 4 still play 1-byte games as before.
 - **C64:** `client/relaymgr.inc` (ca65, `jsr rm::run`, no KERNAL, puts
   back the VIC/CIA/zero page it uses, reads `VICX.RLY`, reads and writes
   `VICX.ID`) and `client/relaymgr.s` → `RELAYMGR.PRG`
@@ -100,8 +103,9 @@ interface doing the same, with login by the player's token.
   in the browser (never uploaded). Sessions are in memory, with a CSRF
   check value and 5 failed logins a minute per address. After a web
   rename the player must replace `VICX.ID` (download offered), or the C64
-  plays as a guest. **Not deployed:** it needs an HTTPS proxy, a port
-  forward and ufw first. Those are the user's (deploy/README.md).
+  plays as a guest. Deployed on the VM behind Caddy (HTTPS,
+  https://arena.nebulasleuth.com; deploy/README.md), with admin pages and
+  the developers' SDK (`sdk/`: ca65, cc65, BASIC).
 - **Open:** Arena keeps its name in `ARENA.CFG`, not `VICX.ID`, so a name
   changed in the manager doesn't reach Arena until Arena reads `VICX.ID`
   as X-Racer does. Including the manager in Arena and X-Racer (a menu

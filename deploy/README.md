@@ -88,6 +88,9 @@ outside private networks, and passes the rest to the relay on
 `--web-proxy` takes the visitor's address from Caddy's `X-Forwarded-For`
 (rate limits, the admin network check) and marks cookies `Secure`. ufw
 allows TCP 80 and 443 from anywhere; the router forwards both to the VM.
+A VM made by `deploy/hyperv/new-relay-vm.ps1` has neither yet: once, by hand,
+`sudo apt install caddy` and `sudo ufw allow 80/tcp && sudo ufw allow 443/tcp`,
+then `push.ps1` (install.sh puts the Caddyfile in place when Caddy is there).
 The site also has a games page with each game's logo (the own games' from
 `logos/`, made by `tools/make_logos.py`; approved games' from the registry),
 a *Register a game* form (with a logo), and *Developers*: `docs/guide.md`

@@ -299,7 +299,7 @@ unsigned char relay_recv(void)
     cbuf[3] = 250;
     cbuf[4] = 0;
     relay_rxlen = 0;
-    if (cmd(5) || rlen < 3 || rbuf[1] || !rbuf[0])
+    if (cmd(5) || rlen < 3 || rbuf[1] || !rbuf[0] || rbuf[0] > 250 || rbuf[0] + 2 > rlen)
         return 0;
     relay_rxlen = rbuf[0];
     memcpy(relay_rx, rbuf + 2, relay_rxlen);

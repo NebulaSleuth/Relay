@@ -1,7 +1,7 @@
 10 rem c64 relay: a game's leaderboard from basic
 20 rem an ultimate with the command interface on. docs/guide.md: the messages
 30 h$="arena.nebulasleuth.com":pt=6465:g$="racr":rem the relay, the game
-40 c=56604:d=56605:r=56606:s=56607:rem the command interface, $df1c-$df1f
+40 c=57116:d=57117:r=57118:s=57119:rem the command interface, $df1c-$df1f
 50 def fn w(o)=asc(mid$(m$,o))+256*asc(mid$(m$,o+1)):rem a word in m$
 60 z$="":for i=1 to 8:z$=z$+chr$(0):next
 70 print chr$(147);"leaderboard ";g$;" on ";h$
@@ -27,6 +27,7 @@
 400 rem page: page, players (2), rows, then rows of 18
 410 n=asc(mid$(m$,5)):print fn w(3);"ranked players":print
 420 print "rank name     wins score other games"
+425 if n=0 then 800:rem (for runs once even for none)
 430 for i=0 to n-1:o=6+18*i:nm$=""
 440 for j=0 to 7:ch$=mid$(m$,o+2+j,1)
 450 if ch$<>chr$(0) then nm$=nm$+ch$

@@ -84,6 +84,8 @@ int main(void)
     number(RELAY_WORD(relay_rx + 2), 1);  /* PAGE: page, total (2), rows, rows x 18, own */
     text(s_players, 20);
     rows = relay_rx[4];
+    if (rows > 10 || 5 + 18 * rows > relay_rxlen)     /* (a damaged PAGE: show none) */
+        rows = 0;
     for (i = 0; i < rows; ++i) {
         r = relay_rx + 5 + 18 * i;        /* rank (2), name (8), wins, score, other, matches */
         at(3 + i);

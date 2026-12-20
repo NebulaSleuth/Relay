@@ -200,13 +200,21 @@ recv:   lda #5
         bne @none
         lda rbuf
         beq @none
+        cmp #251                        ; (250 at most, and all of it in the reply)
+        bcs @none
+        clc
+        adc #2
+        cmp rlen
+        beq :+
+        bcs @none
+:       lda rbuf
         sta rxlen
-        tax
-        dex
+        ldx #0                          ; (upwards: a count from 129 on is negative)
 :       lda rbuf + 2,x
         sta rx,x
-        dex
-        bpl :-
+        inx
+        cpx rxlen
+        bne :-
         lda rx
         cmp #'C'
         bne @got
@@ -250,6 +258,7 @@ ask:    sta asklen
         lda rxlen
         cmp #9
         beq @again                      ; (recv kept the cookie)
+        bne @wait                       ; (a damaged CHALLENGE: not an answer)
 @ans:   cmp want
         bne @wait
         clc

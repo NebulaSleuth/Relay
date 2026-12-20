@@ -7,7 +7,8 @@
  * assembly.
  *
  *     if (relay_init()) ...               no command interface
- *     memcpy(relay_game, "ABCD", 4);      your game's code
+ *     memcpy(relay_game, code, 4);        your game's code, ASCII bytes:
+ *                                         {0x41, 0x42, 0x43, 0x44} for ABCD
  *     if (relay_open()) ...               no network
  *     relay_send(relay_hello());          a message built in relay_tx
  *     n = relay_recv();                   0: nothing waits; else relay_rx[0..n-1]
@@ -30,7 +31,7 @@
  *
  * Build with cl65 -t c64 ... relay.c. Text in relay_game, relay_name and the
  * like is ASCII (as the relay sends it): cc65's c64 target turns string
- * literals into PETSCII, so write codes with RELAY_ASCII or bytes.
+ * literals into PETSCII, so write codes and names as bytes (as example.c does).
  */
 #ifndef RELAY_H
 #define RELAY_H
@@ -44,7 +45,6 @@
 #endif
 #define RELAY_ROWLEN    (4 * RELAY_INPUT) /* a STEPS row */
 #define RELAY_PORT      6465
-#define RELAY_HOST      "arena.nebulasleuth.com"
 
 /* the fields of the messages (set these) */
 extern unsigned char relay_game[4];       /* the game's code */

@@ -1,5 +1,9 @@
 # The relay: design, protocol and deployment
 
+> Design history. The message tables below are the first protocol; the
+> current one (version 5: per-game input of 1, 2 or 4 bytes, the STEPS row
+> length in its header, REQUEST versions 4 and 5) is `docs/guide.md`.
+
 The relay-side text of the Arena design notes (`notes/arena.md` in the VIC-X
 repo, section numbers kept in brackets). The game-side text (graphics,
 gameplay, the C64's menus and network code) stays with the Arena game.
@@ -240,7 +244,8 @@ protocol version bump.
 - **Asking.** A game (or its developer's PC) sends REQUEST "G": version
   (1), GAME (4), title (16, printable ASCII, padded with `$00`), fewest
   and most players (1 each, 2-4), step rate (1, 1-50 Hz), input delay (1,
-  0-8 steps), COOKIE (8, protocol 4, see 6.13): 33 bytes after the type.
+  0-8 steps), from version 5 the input size (1: 1, 2 or 4 bytes), COOKIE
+  (8, see 6.13): 33 bytes after the type (34 in version 5).
   The relay answers STATUS "A": GAME
   (4), status (1): 0 registered, 1 pending, 2 denied, 3 bad request (a
   code not 4 of upper-case A-Z 0-9, or settings out of range), 4 too many
