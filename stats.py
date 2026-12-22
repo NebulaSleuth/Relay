@@ -20,18 +20,33 @@ and other count (what the game counts: the arena's kills and deaths), a
 win for the round's winner if still there, and the steps played. A game's
 leaderboard ranks by its "rank" in games.json (the arena: wins, then
 kills, then fewer deaths), then name.
+
+Reading is done on the caller's thread. A change (a new name, a match, a
+rename...) is done by a writer thread with a connection of its own, and
+the file is in WAL mode, so a read never waits for a commit: the relay's
+games do not stop while the disk takes a change. Called as a method
+(register(name)) a change waits for its answer; Stats.later("register",
+name) does not, and gives a Future of it. The changes waiting together are
+one transaction (one wait for the disk). A database in memory has no
+thread: its changes are done at once.
 """
 import argparse
+import atexit
+import concurrent.futures
+import functools
 import hashlib
 import json
+import queue
 import secrets
 import sqlite3
 import sys
+import threading
 import time
 from pathlib import Path
 
 DEFAULT_DB = Path(__file__).resolve().parent / "arena.db"
 PAGE_ROWS = 10
+BATCH = 64                              # the most changes in one transaction
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS players (
@@ -79,49 +94,156 @@ def token_hash(token):
     return hashlib.sha256(bytes(token)).hexdigest()
 
 
+def change(work):
+    """A method that changes the database: the writer does it, with its
+    connection (self.wdb) and inside its transaction, so it neither
+    commits nor calls another change. Called, it waits for the answer."""
+    @functools.wraps(work)
+    def wait(self, *args):
+        return self.later(work.__name__, *args).result()
+    wait.work = work
+    return wait
+
+
 class Stats:
     def __init__(self, path=DEFAULT_DB, games=None):
         self.games = games if games is not None else load_games()
-        self.db = sqlite3.connect(str(path))
+        memory = str(path) == ":memory:"
+        self.db = sqlite3.connect(str(path), isolation_level=None)     # reads, on the caller's thread
+        if not memory:
+            self.db.execute("PRAGMA journal_mode=WAL")  # a read never waits for the writer's commit
         self.db.executescript(SCHEMA)
-        self.db.commit()
+        self.jobs = self.thread = None
+        self.wdb = self.db                              # (in memory the one connection is the database)
+        if not memory:
+            self.wdb = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
+            self.jobs = queue.SimpleQueue()             # (future, work, args); None: stop
+            self.thread = threading.Thread(target=self._writer, name="stats-writer", daemon=True)
+            self.thread.start()
 
+    def close(self):
+        """Every change waiting done, the thread stopped, the file closed."""
+        if self.thread:
+            self.jobs.put(None)
+            self.thread.join()
+            self.thread = None
+        self.db.close()
+
+    # --- the writer --------------------------------------------------------------
+    def later(self, what, *args):
+        """The change what ("register", "record"...) with args, not waited
+        for: a concurrent.futures.Future of its answer, or of the error
+        that undid it."""
+        job = (concurrent.futures.Future(), getattr(type(self), what).work, args)
+        if self.thread:
+            self.jobs.put(job)
+        else:
+            self._batch([job])
+        return job[0]
+
+    def _writer(self):
+        stop = False
+        while not stop:
+            jobs = [self.jobs.get()]
+            while jobs[-1] is not None and len(jobs) < BATCH:
+                try:
+                    jobs.append(self.jobs.get_nowait())
+                except queue.Empty:
+                    break
+            stop = jobs[-1] is None
+            self._batch([j for j in jobs if j is not None])
+        self.wdb.close()
+
+    def _batch(self, jobs):
+        """jobs as one transaction, so one wait for the disk; each in a
+        savepoint, so one that fails undoes only itself. If the transaction
+        fails (the file locked, the disk) none was done, and each gets the
+        error."""
+        if not jobs:
+            return
+        done = []
+        try:
+            self.wdb.execute("BEGIN IMMEDIATE")
+            for fut, work, args in jobs:
+                self.wdb.execute("SAVEPOINT job")
+                try:
+                    done.append((fut, work(self, *args), None))
+                except Exception as e:
+                    self.wdb.execute("ROLLBACK TO job")
+                    done.append((fut, None, e))
+                self.wdb.execute("RELEASE job")
+            self.wdb.execute("COMMIT")
+        except sqlite3.Error as e:
+            try:
+                if self.wdb.in_transaction:
+                    self.wdb.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            done = [(fut, None, e) for fut, _, _ in jobs]
+        for fut, answer, e in done:
+            if e is None:
+                fut.set_result(answer)
+            else:
+                fut.set_exception(e)
+
+    def _who(self, db, name, token):
+        """'ok' (registered, the token fits), 'guest' (not registered) or 'taken'."""
+        row = db.execute("SELECT token_hash FROM players WHERE name = ?", (name,)).fetchone()
+        if row is None:
+            return "guest"
+        if bytes(token) != bytes(8) and secrets.compare_digest(row[0], token_hash(token)):
+            return "ok"
+        return "taken"
+
+    def _owns(self, name, token):
+        """The writer's check: name's token fits (and it was seen now)."""
+        if self._who(self.wdb, name, token) != "ok":
+            return False
+        Stats.seen.work(self, name)
+        return True
+
+    @change
+    def seen(self, name):
+        """name was here now."""
+        self.wdb.execute("UPDATE players SET last_seen = ? WHERE name = ?", (time.time(), name))
+
+    # --- names -------------------------------------------------------------------
+    @change
     def register(self, name):
         """A new name -> its token (bytes); None when the name is taken."""
         token = secrets.token_bytes(8)
         try:
-            self.db.execute("INSERT INTO players (name, token_hash, created) VALUES (?, ?, ?)",
-                            (name, token_hash(token), time.time()))
+            self.wdb.execute("INSERT INTO players (name, token_hash, created) VALUES (?, ?, ?)",
+                             (name, token_hash(token), time.time()))
         except sqlite3.IntegrityError:
             return None
-        self.db.commit()
         return token
 
+    @change
     def rename(self, old, token, new):
         """True renamed (the profile and its results), False the new name
         taken, None the old name not registered or the token not its."""
-        if self.check(old, token) != "ok":
+        if not self._owns(old, token):
             return None
-        with self.db:
-            if self.db.execute("SELECT 1 FROM players WHERE name = ?", (new,)).fetchone():
-                return False
-            self.db.execute("UPDATE players SET name = ? WHERE name = ?", (new, old))
-            self.db.execute("UPDATE results SET name = ? WHERE name = ?", (new, old))
+        if self.wdb.execute("SELECT 1 FROM players WHERE name = ?", (new,)).fetchone():
+            return False
+        self.wdb.execute("UPDATE players SET name = ? WHERE name = ?", (new, old))
+        self.wdb.execute("UPDATE results SET name = ? WHERE name = ?", (new, old))
         return True
 
+    @change
     def reset(self, name, token, game=None):
         """name's recorded results removed, in game or (None) every game, so
         it leaves those leaderboards; the matches stay for the other
         players. The number removed, or None when the name is not
         registered or the token is not its."""
-        if self.check(name, token) != "ok":
+        if not self._owns(name, token):
             return None
-        with self.db:
-            if game:
-                cur = self.db.execute("DELETE FROM results WHERE name = ? AND match_id IN "
-                                      "(SELECT id FROM matches WHERE game = ?)", (name, game))
-            else:
-                cur = self.db.execute("DELETE FROM results WHERE name = ?", (name,))
+        if game:
+            cur = self.wdb.execute("DELETE FROM results WHERE name = ? AND match_id IN "
+                                   "(SELECT id FROM matches WHERE game = ?)", (name, game))
+        else:
+            cur = self.wdb.execute("DELETE FROM results WHERE name = ?", (name,))
         return cur.rowcount
 
     # --- the operator's (the admin pages; no token needed) ----------------------
@@ -133,40 +255,40 @@ class Stats:
             "FROM players p WHERE p.name LIKE ? ESCAPE '\\' ORDER BY p.name",
             ("%" + like.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%",)).fetchall()
 
+    @change
     def delete_player(self, name):
         """The name and its recorded results gone (the matches stay for the
         other players); the name is free again. False when not registered."""
-        with self.db:
-            self.db.execute("DELETE FROM results WHERE name = ?", (name,))
-            return self.db.execute("DELETE FROM players WHERE name = ?", (name,)).rowcount > 0
+        self.wdb.execute("DELETE FROM results WHERE name = ?", (name,))
+        return self.wdb.execute("DELETE FROM players WHERE name = ?", (name,)).rowcount > 0
 
+    @change
     def admin_reset(self, name, game=None):
         """name's results removed (in game, or every game), as reset() but
         without the token; the number removed."""
-        with self.db:
-            if game:
-                return self.db.execute("DELETE FROM results WHERE name = ? AND match_id IN "
-                                       "(SELECT id FROM matches WHERE game = ?)", (name, game)).rowcount
-            return self.db.execute("DELETE FROM results WHERE name = ?", (name,)).rowcount
+        if game:
+            return self.wdb.execute("DELETE FROM results WHERE name = ? AND match_id IN "
+                                    "(SELECT id FROM matches WHERE game = ?)", (name, game)).rowcount
+        return self.wdb.execute("DELETE FROM results WHERE name = ?", (name,)).rowcount
 
+    @change
     def admin_rename(self, old, new):
         """True renamed, False the new name taken, None the old one not registered."""
-        with self.db:
-            if not self.db.execute("SELECT 1 FROM players WHERE name = ?", (old,)).fetchone():
-                return None
-            if self.db.execute("SELECT 1 FROM players WHERE name = ?", (new,)).fetchone():
-                return False
-            self.db.execute("UPDATE players SET name = ? WHERE name = ?", (new, old))
-            self.db.execute("UPDATE results SET name = ? WHERE name = ?", (new, old))
+        if not self.wdb.execute("SELECT 1 FROM players WHERE name = ?", (old,)).fetchone():
+            return None
+        if self.wdb.execute("SELECT 1 FROM players WHERE name = ?", (new,)).fetchone():
+            return False
+        self.wdb.execute("UPDATE players SET name = ? WHERE name = ?", (new, old))
+        self.wdb.execute("UPDATE results SET name = ? WHERE name = ?", (new, old))
         return True
 
+    @change
     def new_token(self, name):
         """A new token for a registered name (its owner lost it); the old one
         stops working. The token, or None when not registered."""
         token = secrets.token_bytes(8)
-        with self.db:
-            n = self.db.execute("UPDATE players SET token_hash = ? WHERE name = ?",
-                                (token_hash(token), name)).rowcount
+        n = self.wdb.execute("UPDATE players SET token_hash = ? WHERE name = ?",
+                             (token_hash(token), name)).rowcount
         return token if n else None
 
     def ranked(self, game):
@@ -184,35 +306,32 @@ class Stats:
         return out
 
     def check(self, name, token):
-        """'ok' (registered, the token fits), 'guest' (not registered) or 'taken'."""
-        row = self.db.execute("SELECT token_hash FROM players WHERE name = ?", (name,)).fetchone()
-        if row is None:
-            return "guest"
-        if bytes(token) != bytes(8) and secrets.compare_digest(row[0], token_hash(token)):
-            self.db.execute("UPDATE players SET last_seen = ? WHERE name = ?", (time.time(), name))
-            self.db.commit()
-            return "ok"
-        return "taken"
+        """'ok' (registered, the token fits), 'guest' (not registered) or
+        'taken'. Read here; that the name was seen is written later."""
+        who = self._who(self.db, name, token)
+        if who == "ok":
+            self.later("seen", name)
+        return who
 
+    @change
     def record(self, game, group, steps, rate, players):
         """players: dicts name, slot, score, other, win, steps, registered.
         Records the match for the registered ones (still registered: one
         deleted or renamed during the match is left out); returns its id (or
         None when none was registered)."""
         ours = [p for p in players if p["registered"]
-                and self.db.execute("SELECT 1 FROM players WHERE name = ?", (p["name"],)).fetchone()]
+                and self.wdb.execute("SELECT 1 FROM players WHERE name = ?", (p["name"],)).fetchone()]
         if not ours:
             return None
         detail = json.dumps([{k: p[k] for k in ("name", "slot", "score", "other", "win", "registered")}
                              for p in players])
-        cur = self.db.execute("INSERT INTO matches (game, played, grp, steps, rate, detail) "
-                              "VALUES (?, ?, ?, ?, ?, ?)", (game, time.time(), group, steps, rate, detail))
+        cur = self.wdb.execute("INSERT INTO matches (game, played, grp, steps, rate, detail) "
+                               "VALUES (?, ?, ?, ?, ?, ?)", (game, time.time(), group, steps, rate, detail))
         mid = cur.lastrowid
-        self.db.executemany("INSERT INTO results (match_id, name, slot, score, other, win, steps) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                            [(mid, p["name"], p["slot"], p["score"], p["other"], int(p["win"]), p["steps"])
-                             for p in ours])
-        self.db.commit()
+        self.wdb.executemany("INSERT INTO results (match_id, name, slot, score, other, win, steps) "
+                             "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                             [(mid, p["name"], p["slot"], p["score"], p["other"], int(p["win"]), p["steps"])
+                              for p in ours])
         return mid
 
     def board(self, game):
@@ -268,6 +387,7 @@ def main():
     r.add_argument("name")
     a = ap.parse_args()
     st = Stats(a.db, catalog(a.games, a.registry))
+    atexit.register(st.close)
     if a.cmd == "register":
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import protocol as P

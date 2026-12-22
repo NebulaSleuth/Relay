@@ -205,7 +205,20 @@ groups, lobby_leave, result_ends, rejoin, late_joiner.
   and is not recorded. Each agreed match is recorded for its registered
   players: the two counts, the win, the steps played.
   `python stats.py board [GAME] [PAGE]`, `show NAME`, `register NAME`.
-- Tests: stats, taken, two_games, unknown_game, draw.
+- The relay never waits for the disk (2026-12-21). A commit took up to
+  125 ms in a load test, and every game stood still for it. Now the relay's
+  thread only reads; every change (a new name, a rename, a reset, a match,
+  that a name was seen) goes to a writer thread with a connection of its
+  own, and the file is in WAL mode, so a read never waits for a commit.
+  The changes that wait together are one transaction, so a burst of joins
+  is one wait for the disk, not one each. REGISTER, RENAME and RESET are
+  answered once their change is on the disk, as before; a change that
+  fails is logged (`stats_error`) and not answered, and the C64 asks
+  again. The web pages' changes (a rename, a reset, the admin's) wait for
+  the writer: they are rare. While the relay runs, `arena.db-wal` and
+  `arena.db-shm` lie beside `arena.db` and belong to it; closed, it is the
+  one file again. A database in memory (the tests') has no thread.
+- Tests: stats, taken, two_games, unknown_game, draw, stats_writer.
 
 ## RENAME, X-Racer, a lobby rejoin (2026-12-12) [6.10.1]
 

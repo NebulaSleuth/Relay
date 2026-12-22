@@ -120,7 +120,7 @@ steps, desyncs and leaves are found, lobbies, groups, results, statistics,
 names, renames, game registration, the address check and
 `tools/request.py` work, and the relay manager on the C64 (built with
 ca65 and run in `client/sim6502.py`; skipped without ca65) and on the web.
-About 3 minutes; 43 tests.
+About 3 minutes; 44 tests.
 
 ## License
 

@@ -314,6 +314,74 @@ async def t_draw():
     return out
 
 
+async def t_stats_writer():
+    """The statistics in a file: every change is the writer thread's, so the
+    relay does not wait for the disk. A and B register, play and are
+    recorded; RENAME and RESET are answered. While another program holds
+    the file's write lock a change waits in the writer, yet a HELLO's check
+    and a QUERY are served and the loop goes on; unlocked, the change is
+    done. A change that fails undoes only itself. Closed, the statistics
+    are the one file again."""
+    out, r = [], {}
+    with tempfile.TemporaryDirectory() as tmp:
+        db = str(Path(tmp) / "arena.db")
+
+        async def before(relay, specs):
+            for s, name in zip(specs, ("A", "B")):
+                s["token"] = r[name] = await register("127.0.0.1", relay.port, name)
+
+        async def after(relay):
+            port, st = relay.port, relay.stats
+            for g in relay.games:
+                await g.done.wait()
+            r["thread"] = st.thread is not None
+            r["board"] = sorted(x[1] for x in st.board(P.ARENA))
+            lock = sqlite3.connect(db, isolation_level=None)
+            lock.execute("BEGIN IMMEDIATE")             # another program, writing
+            try:
+                t0 = time.monotonic()
+                r["who"] = st.check("A", r["A"])        # (its "seen" waits too)
+                late = st.later("register", "LATE")
+                r["page"] = await ask("127.0.0.1", port, P.query(0, "B"), (P.PAGE,))
+                await asyncio.sleep(0.3)
+                r["locked"] = (late.done(), time.monotonic() - t0)
+            finally:
+                lock.execute("ROLLBACK")
+                lock.close()
+            tok = await asyncio.wait_for(asyncio.wrap_future(late), 5)
+            r["late"] = tok is not None and st.check("LATE", tok)
+            bad = st.later("record", P.ARENA, "", 1, 25, [{"name": "A", "registered": True}])
+            r["next"] = await asyncio.wait_for(asyncio.wrap_future(st.later("register", "NEXT")), 5)
+            r["bad"] = (type(bad.exception()).__name__, st.db.execute("SELECT COUNT(*) FROM matches").fetchone()[0])
+            r["rename"] = await ask("127.0.0.1", port, P.rename("AMY", "A", r["A"]), (P.KEY,))
+            r["renamed"] = st.check("AMY", r["A"])
+            r["reset"] = await ask("127.0.0.1", port, P.reset(P.ARENA, "AMY", r["A"]), (P.CLEARED,))
+
+        relay, ps = await session([{"name": "A", "result_at": 200}, {"name": "B", "result_at": 200}],
+                                  countdown=0.3, before=before, after=after, db=db)
+        relay.close()
+        r["files"] = sorted(p.name for p in Path(tmp).iterdir())
+    if not r["thread"]:
+        out.append("a file's statistics have no writer thread")
+    if r["board"] != ["A", "B"]:
+        out.append(f"recorded {r['board']}, expected A and B")
+    if r["who"] != "ok" or r["page"][0] != P.PAGE:
+        out.append(f"with the file locked: the check {r['who']}, the QUERY {r['page']}")
+    if r["locked"][0] or r["locked"][1] > 2:
+        out.append(f"with the file locked: the change done {r['locked'][0]}, the relay took {r['locked'][1]:.1f} s")
+    if r["late"] != "ok" or not r["next"]:
+        out.append(f"unlocked: LATE {r['late']}, NEXT {r['next']}")
+    if r["bad"] != ("KeyError", 1):
+        out.append(f"a change that failed: {r['bad']}, expected its KeyError and the one match")
+    if r["rename"][0] != P.KEY or r["rename"][1]["status"] != P.KEY_OK or r["renamed"] != "ok":
+        out.append(f"RENAME {r['rename']}, AMY {r['renamed']}")
+    if r["reset"][1] != {"game": "ARNA", "status": P.CLEARED_OK, "count": 1}:
+        out.append(f"RESET {r['reset']}")
+    if r["files"] != ["arena.db"]:
+        out.append(f"after closing: {r['files']}")
+    return out
+
+
 async def t_taken():
     """A registered name: a HELLO without its token, or with another, is
     refused; registering it again says taken; with its token it plays."""
@@ -2036,7 +2104,7 @@ TESTS = [t_two_clean, t_two_lossy, t_four_lossy, t_desync_found, t_leave,
          t_lobby_change, t_registry_broken, t_challenge, t_address_check, t_v3, t_request_tool,
          t_manager, t_web, t_site, t_admin, t_web_proxy, t_c64_manager, t_sdk_asm, t_sdk_c,
          t_input_size, t_input_request, t_sdk_asm_wide, t_review_relay, t_review_web,
-         t_sdk_asm_big, t_web_port_taken]
+         t_sdk_asm_big, t_web_port_taken, t_stats_writer]
 
 
 def main():

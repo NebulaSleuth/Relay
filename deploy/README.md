@@ -54,7 +54,7 @@ the Windows ssh-agent service. Git Bash's ssh doesn't use that agent.
 | Path | What |
 |---|---|
 | `/opt/relay/` | the code, `games.json` and `VERSION` (owned by root, read-only to the service) |
-| `/var/lib/relay/arena.db` | players, tokens and statistics. **Holds real tokens** |
+| `/var/lib/relay/arena.db` | players, tokens and statistics. **Holds real tokens**. While the relay runs, `arena.db-wal` and `arena.db-shm` beside it are part of it |
 | `/var/lib/relay/registry.db` | registered third-party games |
 | `/var/log/relay/` | server and per-game logs and replays; kept 30 days |
 | `/var/backups/relay/` | daily copies of both databases; kept 14 days |
@@ -130,4 +130,7 @@ To remove the VM and its disks, run this in an elevated PowerShell:
     Stop-VM relay -TurnOff; Remove-VM relay -Force
     Remove-Item -Recurse "<VirtualHardDiskPath>\relay"
 
-This deletes `arena.db`. Copy it off the VM first if it matters.
+This deletes `arena.db`. Copy it off the VM first if it matters: stop the
+relay first (`sudo systemctl stop relay`) or take a copy from
+`/var/backups/relay/`, because the file alone can lack the latest changes
+while the relay runs.

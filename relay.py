@@ -347,12 +347,13 @@ class Game:
                 if p.gone_at is None:
                     self.server.send(p, P.end(self.end_reason))
             await asyncio.sleep(END_EVERY)
-        self.record()
+        await self.record()
         self.report()
         self.done.set()
 
-    def record(self):
-        """An agreed match into the statistics, for its registered players."""
+    async def record(self):
+        """An agreed match into the statistics, for its registered players
+        (the statistics' writer does it: the other games go on meanwhile)."""
         if self.end_reason != P.END_ROUND or self.result is None:
             return
         if not self.ranked or self.game not in self.server.catalog:
@@ -360,11 +361,16 @@ class Game:
                      else "the game awaited approval when its lobby opened")
             return
         _, winner, score, other = self.result
-        mid = self.server.stats.record(self.game, self.group, len(self.history), self.rate, [
+        fut = self.server.stats.later("record", self.game, self.group, len(self.history), self.rate, [
             {"name": p.name, "slot": p.slot, "score": score[p.slot], "other": other[p.slot],
              "win": p.slot == winner and p.gone_at is None, "registered": p.registered,
              "steps": p.gone_at if p.gone_at is not None else len(self.history)}
             for p in self.players.values()])
+        try:
+            mid = await asyncio.wrap_future(fut)
+        except sqlite3.Error as e:
+            self.log("unrecorded", why=f"the statistics: {e}")
+            return
         self.log("recorded", match=mid)
 
     def report(self):
@@ -420,7 +426,7 @@ class Relay(asyncio.DatagramProtocol):
     def close(self):
         """The databases and the log (once the relay and its games are done)."""
         self.registry.close()
-        self.stats.db.close()
+        self.stats.close()
         if self.log_file:
             self.log_file.close()
 
@@ -477,6 +483,34 @@ class Relay(asyncio.DatagramProtocol):
     def send(self, p, data):
         p.sent += 1
         self.transport.sendto(data, p.addr)
+
+    def after(self, fut, then):
+        """then(answer), on the loop, once the statistics' writer has done
+        fut's change (Stats.later): the relay does not wait for the disk. A
+        change that failed is logged and gets no answer (the asker repeats
+        its request)."""
+        def done(f):
+            if f.exception() is not None:
+                self.log("stats_error", error=str(f.exception()))
+            else:
+                then(f.result())
+
+        if fut.done():                              # (a database in memory: done already)
+            done(fut)
+            return
+        loop = asyncio.get_running_loop()
+
+        def from_writer(f):
+            try:
+                loop.call_soon_threadsafe(done, f)
+            except RuntimeError:                    # (the loop closed: the relay has stopped)
+                pass
+        fut.add_done_callback(from_writer)
+
+    def answer(self, data, addr):
+        """An answer that waited for the writer (the relay may have stopped since)."""
+        if not self.transport.is_closing():
+            self.transport.sendto(data, addr)
 
     def connection_made(self, transport):
         self.transport = transport
@@ -572,15 +606,22 @@ class Relay(asyncio.DatagramProtocol):
             self.transport.sendto(P.key(P.KEY_BAD), addr)
             return
         old = P.clean_name(f["old"]) if "old" in f else None
-        if old:
-            done = self.stats.rename(old, f["token"], name)
-            if done is not None:
-                self.log("rename", old=old, name=name, ok=done, addr=f"{addr[0]}:{addr[1]}")
-                self.transport.sendto(P.key(P.KEY_OK, bytes(f["token"])) if done else P.key(P.KEY_TAKEN), addr)
-                return                              # (else: a plain REGISTER of the new name)
-        token = self.stats.register(name)
-        self.log("register", name=name, ok=token is not None, addr=f"{addr[0]}:{addr[1]}")
-        self.transport.sendto(P.key(P.KEY_OK, token) if token else P.key(P.KEY_TAKEN), addr)
+        where = f"{addr[0]}:{addr[1]}"
+
+        def registered(token):
+            self.log("register", name=name, ok=token is not None, addr=where)
+            self.answer(P.key(P.KEY_OK, token) if token else P.key(P.KEY_TAKEN), addr)
+
+        def renamed(done):
+            if done is None:                        # (not its name: a plain REGISTER of the new one)
+                self.after(self.stats.later("register", name), registered)
+                return
+            self.log("rename", old=old, name=name, ok=done, addr=where)
+            self.answer(P.key(P.KEY_OK, bytes(f["token"])) if done else P.key(P.KEY_TAKEN), addr)
+        if old:                                     # (the KEY once the change is on the disk)
+            self.after(self.stats.later("rename", old, bytes(f["token"]), name), renamed)
+        else:
+            self.after(self.stats.later("register", name), registered)
 
     def on_query(self, addr, f):
         if not self.address_ok(addr, f):
@@ -624,10 +665,14 @@ class Relay(asyncio.DatagramProtocol):
             self.transport.sendto(P.cleared(raw, P.CLEARED_NO_GAME), addr)
             return
         name = P.clean_name(f["name"])
-        n = self.stats.reset(name, f["token"], game) if name else None
-        self.log("reset", name=name, game=game or "all", removed=n, addr=f"{addr[0]}:{addr[1]}")
-        self.transport.sendto(P.cleared(raw, P.CLEARED_NOT_YOURS) if n is None
-                              else P.cleared(raw, P.CLEARED_OK, n), addr)
+
+        def cleared(n):
+            self.log("reset", name=name, game=game or "all", removed=n, addr=f"{addr[0]}:{addr[1]}")
+            self.answer(P.cleared(raw, P.CLEARED_NOT_YOURS) if n is None else P.cleared(raw, P.CLEARED_OK, n), addr)
+        if name:
+            self.after(self.stats.later("reset", name, bytes(f["token"]), game), cleared)
+        else:
+            cleared(None)
 
     def cookie(self, ip, minute=None):
         """The address check's cookie for an IP address: a keyed hash of the
