@@ -791,19 +791,28 @@ async def serve(host, port, relay=None, until=None, web=None, admin=None, admin_
     transport, _ = await loop.create_datagram_endpoint(lambda: relay, sock=sock)
     relay.port = transport.get_extra_info("sockname")[1]
     pages = None
-    if web:
-        from web import ADMIN_FROM, Web
-        pages = Web(relay, admin=admin, admin_from=admin_from or ADMIN_FROM, proxy=web_proxy)
-        relay.web = pages
-        relay.web_port = await pages.start(*web)
-    relay.ready.set()
-    try:
+    try:                                            # (the UDP socket closed if the web's port fails)
+        if web:
+            from web import ADMIN_FROM, Web
+            pages = Web(relay, admin=admin, admin_from=admin_from or ADMIN_FROM, proxy=web_proxy)
+            relay.web = pages
+            relay.web_port = await pages.start(*web)
+        relay.ready.set()
         await relay.run(until)
     finally:
         transport.close()
         if pages:
             pages.close()
     return relay
+
+
+def web_addr(text):
+    """--web's HOST:PORT as (host, port), an IPv6 host in brackets ([::1]:8080);
+    None if it is not one."""
+    h, _, pt = text.rpartition(":")
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    return (h, int(pt)) if h and pt.isdigit() else None
 
 
 def main():
@@ -835,10 +844,9 @@ def main():
     a = ap.parse_args()
     web = None
     if a.web:
-        h, _, pt = a.web.rpartition(":")
-        if not h or not pt.isdigit():
-            ap.error("--web: HOST:PORT")
-        web = (h, int(pt))
+        web = web_addr(a.web)
+        if not web:
+            ap.error("--web: HOST:PORT ([IPv6]:PORT)")
     games = load_games(a.games)
     print(f"relay on UDP {a.host}:{a.port}: games {', '.join(games)}, statistics in {a.db}, "
           f"registry in {a.registry}, protocol {'4 and 5' if a.v4_only else '3, 4 and 5'}")

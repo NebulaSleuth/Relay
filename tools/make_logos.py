@@ -3,9 +3,9 @@
 # Copyright (C) 2026 Michael Hartman
 
 """The logos of the operator's own games (logos/ARNA.png, logos/RACR.png),
-made from the games' own art: Arena's ship sprite and X-Racer's car, with the
-title in a chunky C64-style pixel font. Needs Pillow and the Arena and
-X-Racer repos beside this one (or --arena / --racer).
+made from the games' own art: Arena's ship sprite and X-Racer's car, each
+with the title as the game's own menu draws it. Needs Pillow and the Arena
+and X-Racer repos beside this one (or --arena / --racer).
 
     python tools/make_logos.py [--arena ../Arena] [--racer ../X-Racer]
 
@@ -24,6 +24,8 @@ BLACK, WHITE, CYAN, PURPLE = (0, 0, 0), (255, 255, 255), (112, 164, 178), (111, 
 BLUE, YELLOW, ORANGE, BROWN = (53, 40, 121), (184, 199, 111), (111, 79, 37), (67, 57, 0)
 LRED, DGREY, GREY, LGREEN = (154, 103, 89), (68, 68, 68), (108, 108, 108), (154, 210, 132)
 LBLUE, LGREY, RED = (108, 94, 181), (149, 149, 149), (104, 55, 43)
+# Arena's menu logo: white, yellow, orange, red as its VIC-X version shows them
+ARENA_WHITE, ARENA_YELLOW, ARENA_ORANGE, ARENA_RED = (255, 255, 255), (255, 255, 70), (183, 99, 30), (175, 60, 88)
 
 FONT = {                                # 5 x 7, "#" set
     "A": [".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"],
@@ -80,10 +82,22 @@ def arena(repo):
     sheet = Image.open(repo / "src/art/arena_ship.png").convert("RGBA")
     ship = sheet.crop((0, 0, 32, 32)).resize((96, 96), Image.NEAREST)
     img.paste(ship, (12, (H - 96) // 2 - 4), ship)
-    s = "ARENA"
-    scale = 7
-    rows = [WHITE, CYAN, CYAN, LBLUE, LBLUE, PURPLE, BLUE]
-    text(img, s, 124 + (W - 124 - width(s, scale)) // 2 - 6, (H - 7 * scale) // 2 - 4, scale, rows, BLUE)
+    # the title as the game draws it: its menu's logo (src/menu_art.py's LOGO,
+    # blocks of 4 x 4 pixels there) and that logo's colours, which go by the
+    # menu's text rows: the first row of blocks white, then two each yellow,
+    # orange and red (as the VIC-X version shows them)
+    import sys
+    sys.path.insert(0, str(repo / "src"))
+    import menu_art
+    title, scale = menu_art.LOGO, 7
+    rows = [ARENA_WHITE] + [ARENA_YELLOW] * 2 + [ARENA_ORANGE] * 2 + [ARENA_RED] * 2
+    assert len(title) == len(rows)
+    x0 = 124 + (W - 124 - scale * len(title[0])) // 2 - 6
+    y0 = (H - scale * len(title)) // 2 - 4
+    for r, line in enumerate(title):
+        for c, bit in enumerate(line):
+            if bit == "#":
+                img.paste(rows[r], (x0 + c * scale, y0 + r * scale, x0 + (c + 1) * scale, y0 + (r + 1) * scale))
     return img
 
 

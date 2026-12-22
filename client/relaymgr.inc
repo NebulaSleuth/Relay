@@ -39,7 +39,9 @@
 ;     ROM (RM_SCREEN must be in VIC bank 0 or 2, outside $1000-$1FFF).
 ;   - It saves and puts back the VIC-II, CIA and zero-page bytes it uses.
 ;     RM_SCREEN's 1000 bytes and the colour RAM are its own while it runs:
-;     the game redraws its screen afterwards.
+;     the game redraws its screen afterwards. $D011's bit 7 cannot be read
+;     back (a read gives the raster line's), so it is put back as 0: a game
+;     with a raster interrupt sets $D011 bit 7 and $D012 again.
 ;   - Run it at 1 MHz (turbo off): the command interface wants it.
 ;   - The command interface's DOS target is left in the folder where
 ;     VICX.ID was looked for, as every VIC-X game's start does. A socket of
@@ -134,10 +136,15 @@ K_RET   = $0D
 K_DEL   = $14
 
 TRIES   = 8                             ; a request sent up to 8 times,
-POLLS   = 10                            ; read up to 10 times after each (some 0.5 s)
+POLLS   = 10                            ; read up to 10 times after each: an empty
+                                        ; READ waits 40 ms on an Ultimate, then a
+                                        ; tick, so some 0.5 s a try and 4 s in all,
+                                        ; past the relay's one REGISTER/RENAME/RESET
+                                        ; a second (a repeat inside it is dropped)
 GROWS   = 6                             ; games on a LIST page
 GROW    = 38                            ; a LIST row: GAME, title, score, other, ranked
 BROWS   = 10                            ; rows on a PAGE
+R_D011  = 5                             ; $D011's place in regl/regh (Data)
 HOSTMAX = 63
 RLY_MAX = 80
 
@@ -162,6 +169,9 @@ run:    php
         sta rsave,x
         dex
         bpl :-
+        lda rsave + R_D011              ; (bit 7 read is the raster line's, not ours)
+        and #$7F
+        sta rsave + R_D011
         lda #0                          ; the screen: text, the character ROM
         sta $D015
         sta $D01A
@@ -564,7 +574,9 @@ board:  lda #0
         lda btotal + 1
         sta nv + 1
         ldx #0
-@pg:    inx
+@pg:    cpx #255                        ; (at most 255: QUERY's page is a byte)
+        beq :+
+        inx
         lda nv
         sec
         sbc #BROWS
@@ -911,7 +923,10 @@ nshow:  ldx #6
         bne :+
         lda #$A0                        ; the cursor: a reversed space
         bne @put
-:       lda nbuf,x
+:       bcc @ch
+        lda #' '                        ; after the cursor: spaces (nbuf is 8)
+        bne @put
+@ch:    lda nbuf,x
         jsr ascsc
 @put:   jsr putc
         inc gi

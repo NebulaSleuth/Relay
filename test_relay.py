@@ -963,6 +963,39 @@ async def t_input_size():
     return out
 
 
+async def t_web_port_taken():
+    """serve() with --web on a port already taken raises, and the relay's
+    UDP socket is closed (its port can be bound again); --web takes an
+    IPv6 [host]:port."""
+    out = []
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+            sk.bind(("127.0.0.1", 0))
+            udp = sk.getsockname()[1]
+        relay = Relay(quiet=True)
+        try:
+            await asyncio.wait_for(serve("127.0.0.1", udp, relay=relay, web=busy.getsockname()), 10)
+            out.append("serve() did not raise")
+        except OSError:
+            pass
+        finally:
+            relay.close()
+    await asyncio.sleep(0.1)                            # (a transport closes on the loop's next turn)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+        try:
+            sk.bind(("127.0.0.1", udp))
+        except OSError:
+            out.append("the UDP socket stayed open after the web port failed")
+    from relay import web_addr
+    for text, want in (("[::1]:8080", ("::1", 8080)), ("127.0.0.1:80", ("127.0.0.1", 80)),
+                       ("host:x", None), (":80", None), ("[]:80", None)):
+        if web_addr(text) != want:
+            out.append(f"web_addr({text!r}) = {web_addr(text)}")
+    return out
+
+
 async def t_review_relay():
     """Review fixes in the relay: one-byte H and G datagrams are ignored (the
     relay goes on); a game's input size changed while its lobby waits
@@ -1875,7 +1908,9 @@ async def t_c64_manager():
     then a taken name is refused and a free one renames it; the games list
     and a leaderboard with the player's own row; RESET in one game and in
     every game; RUN/STOP returns with the registers and zero page as they
-    were. Skipped without ca65."""
+    were ($D011 with bit 7 clear: a read gives the raster line's, here
+    line 300). The name being typed shows nothing after its cursor.
+    Skipped without ca65."""
     sys.path.insert(0, str(Path(__file__).resolve().parent / "client"))
     import build as cbuild
     from sim6502 import C64, UCI
@@ -1906,13 +1941,16 @@ async def t_c64_manager():
 
     def run():
         c64.mem[0xFB:0xFF] = b"\x11\x22\x33\x44"
-        c64.mem[0xD020], c64.mem[0xD018] = 5, 0x17
+        c64.mem[0xD020], c64.mem[0xD018], c64.mem[0xD011] = 5, 0x17, 0x1B
+        c64.cycles += (300 - c64.line()) % 312 * 63      # called on raster line 300
         c64.call(labels["run"])
         wait("RELAY MANAGER")
         wait(f"127.0.0.1:{relay.port}")
         c64.press("2")
         wait("CHANGE NAME")
         c64.type("ACE")
+        if "?" in c64.screen()[6]:
+            out.append(f"the name being typed: {c64.screen()[6]!r}")
         c64.press("RETURN")
         wait("SAVED IN VICX.ID")
         idf = uci.files["/SD"].get("VICX.ID", b"")
@@ -1972,7 +2010,8 @@ async def t_c64_manager():
         c64.keys.add((7, 7))
         if not c64.run(timeout=10):
             out.append("RUN/STOP did not return")
-        if bytes(c64.mem[0xFB:0xFF]) != b"\x11\x22\x33\x44" or c64.mem[0xD020] != 5 or c64.mem[0xD018] != 0x17:
+        if (bytes(c64.mem[0xFB:0xFF]) != b"\x11\x22\x33\x44" or c64.mem[0xD020] != 5 or c64.mem[0xD018] != 0x17
+                or c64.mem[0xD011] != 0x1B):
             out.append("the zero page or the VIC-II registers were not put back")
         idaddr = labels["id"]
         if bytes(c64.mem[idaddr:idaddr + 16]) != P.pad("CAT", 8) + tok or c64.mem[labels["idok"]] != 1:
@@ -1997,7 +2036,7 @@ TESTS = [t_two_clean, t_two_lossy, t_four_lossy, t_desync_found, t_leave,
          t_lobby_change, t_registry_broken, t_challenge, t_address_check, t_v3, t_request_tool,
          t_manager, t_web, t_site, t_admin, t_web_proxy, t_c64_manager, t_sdk_asm, t_sdk_c,
          t_input_size, t_input_request, t_sdk_asm_wide, t_review_relay, t_review_web,
-         t_sdk_asm_big]
+         t_sdk_asm_big, t_web_port_taken]
 
 
 def main():
